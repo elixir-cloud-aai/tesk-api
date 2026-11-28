@@ -143,7 +143,10 @@ Kubernetes 1.31 and later set first. For a moment after a pod ends, its job
 counts it neither as active nor as succeeded or failed, but lists it in
 `status.uncountedTerminatedPods`: such pods count as succeeded or failed as
 listed there, so that a task whose taskmaster's job is just finishing never
-gets the final state `SYSTEM_ERROR` (rule 8) in that moment. The
+gets the final state `SYSTEM_ERROR` (rule 8) in that moment. Once
+Kubernetes has counted a failed pod of the taskmaster's job, a job that
+waits to retry it is still `SYSTEM_ERROR` until its next pod is pending
+(rule 8). The
 taskmaster keeps the jobs that failed, so that their state and logs stay
 available, and it always ends with exit code 0; the state doesn't depend on
 it.

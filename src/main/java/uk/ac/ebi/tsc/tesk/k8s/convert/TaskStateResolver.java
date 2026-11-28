@@ -228,7 +228,8 @@ public final class TaskStateResolver {
         }
         // A failed pod that Kubernetes hasn't counted yet isn't active any
         // more, but the job hasn't ended: it may still retry or fail (issue
-        // #233); an uncounted succeeded pod completed the job (rule above)
+        // #233); an uncounted succeeded pod completed the job (see
+        // taskmasterCompleted)
         if (isActive(taskmasterJob) || hasUncountedFailedPods(taskmasterJob)) {
             if (executors.isEmpty()) {
                 return TesState.INITIALIZING;

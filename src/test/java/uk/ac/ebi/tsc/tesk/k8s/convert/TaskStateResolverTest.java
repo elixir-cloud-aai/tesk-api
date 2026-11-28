@@ -488,21 +488,37 @@ class TaskStateResolverTest {
     }
 
     /**
-     * An executor or the outputs filer whose pod succeeded but that Kubernetes hasn't counted yet
-     * has completed, too (issue #233).
+     * An executor whose pod succeeded but that Kubernetes hasn't counted yet has completed, too
+     * (issue #233).
      */
     @Test
-    void uncountedSucceededExecutorAndFilerAreComplete() {
+    void uncountedSucceededExecutorIsComplete() {
         Task task =
                 task(
                         false,
                         JobState.SUCCEEDED,
                         JobState.SUCCEEDED,
                         JobState.SUCCEEDED,
-                        JobState.SUCCEEDED);
+                        JobState.ABSENT);
         task.getExecutors().get(1).getJob().status(finishing(true));
+        assertThat(TaskStateResolver.resolve(task, () -> 2)).isEqualTo(TesState.COMPLETE);
+    }
+
+    /**
+     * After an ignored failure, an outputs filer whose pod succeeded but that Kubernetes hasn't
+     * counted yet has completed, so the task is complete (issue #233).
+     */
+    @Test
+    void uncountedSucceededFilerAfterIgnoredFailureIsComplete() {
+        Task task =
+                task(
+                        false,
+                        JobState.SUCCEEDED,
+                        JobState.SUCCEEDED,
+                        JobState.FAILED,
+                        JobState.SUCCEEDED);
+        ignoreError(task, 1, "true");
         task.getOutputFiler().get().getJob().status(finishing(true));
-        ignoreError(task, 0, "true");
         assertThat(TaskStateResolver.resolve(task, () -> 2, () -> true))
                 .isEqualTo(TesState.COMPLETE);
     }
