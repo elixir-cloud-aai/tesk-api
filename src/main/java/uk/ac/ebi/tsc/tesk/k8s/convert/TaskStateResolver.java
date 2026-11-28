@@ -13,6 +13,7 @@ import io.kubernetes.client.openapi.models.V1ObjectMeta;
 import io.kubernetes.client.openapi.models.V1Pod;
 import io.kubernetes.client.openapi.models.V1PodCondition;
 import io.kubernetes.client.openapi.models.V1PodStatus;
+import io.kubernetes.client.openapi.models.V1UncountedTerminatedPods;
 import java.time.OffsetDateTime;
 import java.util.Arrays;
 import java.util.Collections;
@@ -43,6 +44,14 @@ public final class TaskStateResolver {
      */
     private static final Set<String> FAILED_CONDITIONS =
             Collections.unmodifiableSet(new HashSet<>(Arrays.asList("Failed", "FailureTarget")));
+
+    /**
+     * Job conditions that mark a completed job, when their status is "True"; Kubernetes 1.31+ sets
+     * SuccessCriteriaMet before Complete (issue #233).
+     */
+    private static final Set<String> SUCCEEDED_CONDITIONS =
+            Collections.unmodifiableSet(
+                    new HashSet<>(Arrays.asList("Complete", "SuccessCriteriaMet")));
 
     /**
      * Reasons of the pod condition DisruptionTarget (Kubernetes 1.26+) that make an executor's
@@ -217,7 +226,10 @@ public final class TaskStateResolver {
         if (hasPendingPod(taskmaster)) {
             return TesState.QUEUED;
         }
-        if (isActive(taskmasterJob)) {
+        // A failed pod that Kubernetes hasn't counted yet isn't active any
+        // more, but the job hasn't ended: it may still retry or fail (issue
+        // #233); an uncounted succeeded pod completed the job (rule above)
+        if (isActive(taskmasterJob) || hasUncountedFailedPods(taskmasterJob)) {
             if (executors.isEmpty()) {
                 return TesState.INITIALIZING;
             }
@@ -310,22 +322,52 @@ public final class TaskStateResolver {
     }
 
     private static boolean hasFailedCondition(V1Job job) {
+        return hasCondition(job, FAILED_CONDITIONS);
+    }
+
+    /** Whether the job has one of these conditions with the status "True". */
+    private static boolean hasCondition(V1Job job, Set<String> types) {
         List<V1JobCondition> conditions =
                 Optional.ofNullable(job.getStatus())
                         .map(V1JobStatus::getConditions)
                         .orElse(Collections.emptyList());
         return conditions.stream()
                 .anyMatch(condition ->
-                        FAILED_CONDITIONS.contains(condition.getType())
+                        types.contains(condition.getType())
                                 && "True".equals(condition.getStatus()));
     }
 
+    /**
+     * Whether a job completed: a pod succeeded, also one that Kubernetes hasn't counted yet (it is
+     * in {@code uncountedTerminatedPods}), or the job has the condition Complete or
+     * SuccessCriteriaMet (issue #233).
+     */
     private static boolean hasSucceeded(V1Job job) {
-        return count(job, V1JobStatus::getSucceeded) > 0;
+        return count(job, V1JobStatus::getSucceeded) > 0
+                || !uncounted(job, V1UncountedTerminatedPods::getSucceeded).isEmpty()
+                || hasCondition(job, SUCCEEDED_CONDITIONS);
     }
 
+    /** Whether a pod of the job failed, also one that Kubernetes hasn't counted yet. */
     private static boolean hasFailedPods(V1Job job) {
-        return count(job, V1JobStatus::getFailed) > 0;
+        return count(job, V1JobStatus::getFailed) > 0 || hasUncountedFailedPods(job);
+    }
+
+    /**
+     * Whether the job has failed pods that Kubernetes hasn't counted yet: for a moment after a pod
+     * ends, a job has it neither as active nor in its counts, only in {@code
+     * uncountedTerminatedPods} (issue #233).
+     */
+    private static boolean hasUncountedFailedPods(V1Job job) {
+        return !uncounted(job, V1UncountedTerminatedPods::getFailed).isEmpty();
+    }
+
+    private static List<String> uncounted(
+            V1Job job, Function<V1UncountedTerminatedPods, List<String>> pods) {
+        return Optional.ofNullable(job.getStatus())
+                .map(V1JobStatus::getUncountedTerminatedPods)
+                .map(pods)
+                .orElse(Collections.emptyList());
     }
 
     private static boolean isActive(V1Job job) {

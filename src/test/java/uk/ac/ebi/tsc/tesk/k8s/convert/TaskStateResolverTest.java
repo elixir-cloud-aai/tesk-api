@@ -14,6 +14,7 @@ import io.kubernetes.client.openapi.models.V1Pod;
 import io.kubernetes.client.openapi.models.V1PodCondition;
 import io.kubernetes.client.openapi.models.V1PodSpec;
 import io.kubernetes.client.openapi.models.V1PodStatus;
+import io.kubernetes.client.openapi.models.V1UncountedTerminatedPods;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -466,6 +467,144 @@ class TaskStateResolverTest {
         Task task = task(false, JobState.NEW, JobState.ABSENT, JobState.ABSENT, JobState.ABSENT);
         task.getTaskmaster().getJob().getStatus().failed(1);
         assertThat(TaskStateResolver.resolve(task, () -> 1)).isEqualTo(TesState.SYSTEM_ERROR);
+    }
+
+    /**
+     * A taskmaster whose pod succeeded but that Kubernetes hasn't counted yet (no active or
+     * succeeded pods, the pod in {@code uncountedTerminatedPods}, no condition): the job has
+     * completed, and so has the task (issue #233).
+     */
+    @Test
+    void uncountedSucceededTaskmasterIsComplete() {
+        Task task =
+                task(
+                        false,
+                        JobState.SUCCEEDED,
+                        JobState.SUCCEEDED,
+                        JobState.SUCCEEDED,
+                        JobState.SUCCEEDED);
+        task.getTaskmaster().getJob().status(finishing(true));
+        assertThat(TaskStateResolver.resolve(task, () -> 2)).isEqualTo(TesState.COMPLETE);
+    }
+
+    /**
+     * An executor or the outputs filer whose pod succeeded but that Kubernetes hasn't counted yet
+     * has completed, too (issue #233).
+     */
+    @Test
+    void uncountedSucceededExecutorAndFilerAreComplete() {
+        Task task =
+                task(
+                        false,
+                        JobState.SUCCEEDED,
+                        JobState.SUCCEEDED,
+                        JobState.SUCCEEDED,
+                        JobState.SUCCEEDED);
+        task.getExecutors().get(1).getJob().status(finishing(true));
+        task.getOutputFiler().get().getJob().status(finishing(true));
+        ignoreError(task, 0, "true");
+        assertThat(TaskStateResolver.resolve(task, () -> 2, () -> true))
+                .isEqualTo(TesState.COMPLETE);
+    }
+
+    /**
+     * A job with the condition SuccessCriteriaMet (Kubernetes 1.31+, set before Complete while pods
+     * terminate) or Complete has completed, before Kubernetes has counted its pods (issue #233).
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"SuccessCriteriaMet", "Complete"})
+    void successConditionCompletesJob(String condition) {
+        Task task =
+                task(
+                        false,
+                        JobState.SUCCEEDED,
+                        JobState.SUCCEEDED,
+                        JobState.SUCCEEDED,
+                        JobState.ABSENT);
+        task.getTaskmaster()
+                .getJob()
+                .status(
+                        new V1JobStatus()
+                                .active(0)
+                                .succeeded(0)
+                                .addConditionsItem(
+                                        new V1JobCondition().type(condition).status("True")));
+        assertThat(TaskStateResolver.resolve(task, () -> 2)).isEqualTo(TesState.COMPLETE);
+    }
+
+    /** Success conditions whose status isn't "True" don't complete a job (issue #233). */
+    @Test
+    void successConditionsThatAreNotTrueDontCount() {
+        Task task =
+                task(false, JobState.RUNNING, JobState.RUNNING, JobState.ABSENT, JobState.ABSENT);
+        task.getExecutors()
+                .get(0)
+                .getJob()
+                .getStatus()
+                .addConditionsItem(new V1JobCondition().type("SuccessCriteriaMet").status("False"))
+                .addConditionsItem(new V1JobCondition().type("Complete").status("Unknown"));
+        task.getTaskmaster()
+                .getJob()
+                .getStatus()
+                .addConditionsItem(new V1JobCondition().type("Complete").status("False"));
+        assertThat(TaskStateResolver.resolve(task, () -> 2)).isEqualTo(TesState.RUNNING);
+    }
+
+    /**
+     * A taskmaster with no active pod and a failed one that Kubernetes hasn't counted yet, and no
+     * condition, hasn't ended: the task keeps the state of an active taskmaster, never the final
+     * SYSTEM_ERROR (issue #233).
+     */
+    @ParameterizedTest(name = "executors {0},{1}: {2}")
+    @CsvSource({
+        "ABSENT, ABSENT, INITIALIZING",
+        "SUCCEEDED, RUNNING, RUNNING",
+        "SUCCEEDED, PENDING, QUEUED",
+        "SUCCEEDED, SUCCEEDED, RUNNING",
+    })
+    void uncountedFailedTaskmasterHasNotEnded(
+            JobState executor0, JobState executor1, TesState expected) {
+        Task task = task(false, JobState.RUNNING, executor0, executor1, JobState.ABSENT);
+        task.getTaskmaster().getJob().status(finishing(false));
+        task.getTaskmaster().getPods().get(0).getStatus().phase("Failed");
+        assertThat(TaskStateResolver.resolve(task, () -> 2)).isEqualTo(expected);
+    }
+
+    /**
+     * Once the taskmaster has ended, an executor's failed pod that Kubernetes hasn't counted yet
+     * counts as failed, as counted ones do (issue #233).
+     */
+    @Test
+    void uncountedFailedExecutorAfterTaskmasterIsExecutorError() {
+        Task task =
+                task(
+                        false,
+                        JobState.SUCCEEDED,
+                        JobState.SUCCEEDED,
+                        JobState.SUCCEEDED,
+                        JobState.ABSENT);
+        task.getExecutors().get(1).getJob().status(finishing(false));
+        task.getExecutors().get(1).getPods().get(0).getStatus().phase("Failed");
+        assertThat(TaskStateResolver.resolve(task, () -> 2)).isEqualTo(TesState.EXECUTOR_ERROR);
+    }
+
+    /**
+     * The status of a job whose only pod has ended but that Kubernetes hasn't counted yet: no
+     * active, succeeded or failed pods, the pod's UID in {@code uncountedTerminatedPods}, and no
+     * condition (issue #233).
+     */
+    private static V1JobStatus finishing(boolean succeeded) {
+        V1UncountedTerminatedPods uncounted = new V1UncountedTerminatedPods();
+        if (succeeded) {
+            uncounted.addSucceededItem("pod-uid");
+        } else {
+            uncounted.addFailedItem("pod-uid");
+        }
+        return new V1JobStatus()
+                .active(0)
+                .succeeded(0)
+                .failed(0)
+                .uncountedTerminatedPods(uncounted);
     }
 
     /**
