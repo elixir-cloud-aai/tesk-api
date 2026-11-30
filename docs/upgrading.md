@@ -2,76 +2,167 @@
 
 ## To 2.1.0
 
-From 2.0.0, deployments with tokens of service clients must convert their
-settings (TESK API doesn't start with the old ones), deployments with the
-`auth` profile should check who sees which tasks now (users see only their
-own tasks by default), clients that still read the API description at
-`/v2/api-docs` must move to `/v3/api-docs`, and deployments should check
-the new default resources of the taskmaster and the executors, and the new
-default images of the taskmaster and the filer, against their namespaces'
-quotas and `LimitRange`s. The new security contexts are off by default.
-Read all of the items below before you upgrade; from 1.2.0, also those of
-[To 2.0.0](#to-200).
+From 2.0.0, every deployment must change its settings: `auth` is the
+default profile, and TESK API doesn't start with the settings of the group
+model or of the service clients of 2.0.0. With `auth`, set the issuers and
+the audiences of your front ends' tokens, deploy a decision service that
+decides who may create tasks, and delete the tasks created before the
+upgrade, which belong to nobody now (every caller sees only its own tasks);
+without authentication, set the `noauth` profile explicitly. Clients that
+still read the API description at `/v2/api-docs` must move to
+`/v3/api-docs`, and deployments should check the new default resources of
+the taskmaster and the executors, and the new default images of the
+taskmaster and the filer, against their namespaces' quotas and
+`LimitRange`s. The new security contexts are off by default. Read all of
+the items below before you upgrade; from 1.2.0, also those of [To
+2.0.0](#to-200).
 
-- **Service clients: audiences per client (breaking).** With tokens of
-  service clients on (`TESK_API_AUTHORISATION_SERVICE_CLIENTS_ENABLED`),
-  each client is listed with its own audiences, and a client's token is
-  accepted only for one of them
-  ([#215](https://github.com/elixir-cloud-aai/tesk-api/issues/215)): one
-  JSON variable, `TESK_API_AUTHORISATION_SERVICE_CLIENTS_CLIENTS`, replaces
-  `TESK_API_AUTHORISATION_SERVICE_CLIENTS_CLIENT_IDS` and
-  `TESK_API_AUTHORISATION_SERVICE_CLIENTS_AUDIENCE`, which are removed:
-  with either of them still set (also to an empty value: remove them), or
-  without the new one, TESK API doesn't start. Convert them as follows (see [Tokens of
-  services](access-control.md#settings)):
+- **Authentication with the token validator (breaking, security).** TESK
+  API checks every access token itself, against the keys of the configured
+  issuers, and no longer calls the user info endpoint of the provider
+  ([#227](https://github.com/elixir-cloud-aai/tesk-api/issues/227); see
+  [Token validation](access-control.md#token-validation)):
 
-    ```bash
-    # 2.0.0
-    TESK_API_AUTHORISATION_SERVICE_CLIENTS_CLIENT_IDS=gateway,smoke
-    TESK_API_AUTHORISATION_SERVICE_CLIENTS_AUDIENCE=https://tesk.example.org
-    # 2.1.0
-    TESK_API_AUTHORISATION_SERVICE_CLIENTS_CLIENTS='{"gateway": {"audiences": ["https://tesk.example.org"]}, "smoke": {"audiences": ["https://tesk.example.org"]}}'
-    ```
+    * **The default profile is `auth`** (before: `noauth`). TESK API doesn't
+      start with it unless at least one issuer is set. To run without
+      authentication, set `SPRING_PROFILES_ACTIVE=noauth` explicitly (TESK
+      API logs a warning at startup); only for installations that nobody else
+      can reach.
+    * **New settings** (`tesk.api.auth.*`, see
+      [Settings](access-control.md#settings)): the issuers
+      (`TESK_API_AUTH_ISSUERS_<i>_URL`), the audiences of users' tokens per
+      issuer (`…_AUDIENCES`: the client IDs of your front ends, e.g. a portal
+      and the Swagger UI, `TESK_API_SWAGGER_OAUTH_CLIENT_ID`), and the service
+      clients per issuer (`…_SERVICECLIENTS_<j>_CLIENTID`). User tokens are now
+      refused unless they are JWT access tokens (`typ` `at+jwt`) of a
+      configured issuer with one of its audiences: check that your provider
+      issues such tokens to your front ends before you upgrade (LS Login
+      does).
+    * **`SECURITY_OAUTH2_RESOURCE_USER_INFO_URI` is ignored**; remove it.
+    * **The service clients' settings are removed**, and with one of them
+      still set (also to an empty value: remove them), in any profile, TESK
+      API doesn't start, and names the setting with what replaces it:
 
-    Each client gets the former shared audience; then give each client its
-    own audiences where your provider allows, so that one client's tokens
-    aren't accepted for another's. Without `…_AUDIENCE` (any audience), give
-    each client its audiences: any audience is no longer the default.
-    `{"allowAnyAudience": true}` keeps the former behaviour for a client,
-    but accepts every token that the issuer issues to it, also tokens meant
-    for other services (so a token leaked from or replayed by another
-    service works at TESK API): use it only for testing or while setting up
-    a federation, not in production (TESK API logs a warning at startup for
-    each such client; see [Trust
-    implications](access-control.md#trust-implications)). For a downgrade to
-    2.0.0, restore `…_CLIENT_IDS` and `…_AUDIENCE`: 2.0.0 ignores
-    `…_CLIENTS`, and without `…_CLIENT_IDS` it doesn't start. With the
-    Helm chart of TESK, use the chart release that renders the new variable
-    (`auth.tokenClients.clients` as a map from client ID to `audiences`, see
-    [TESK#336](https://github.com/elixir-cloud-aai/TESK/issues/336)); older
-    chart releases render the removed variables, which stop TESK API 2.1.0
-    from starting. During a rolling update, pods of 2.0.0 still accept
-    every listed client's tokens for the former shared audience: the
-    audiences per client hold once the rollout has completed. Without
-    service clients, nothing changes.
-- **Tasks visible to their owner only (behaviour change, security).** With
-  the `auth` profile, users get, list and cancel only their own tasks,
-  whatever their groups
-  ([#218](https://github.com/elixir-cloud-aai/tesk-api/issues/218)): super
-  admins no longer see all tasks of the installation, and team admins no
-  longer see the tasks of other members of their teams; requests for other
-  users' tasks give `403 Forbidden`, and lists leave them out. Groups still
-  decide who may create tasks. Handle stuck or abusive tasks through
-  Kubernetes (e.g. with `kubectl`). To keep the previous
-  behaviour, set `TESK_API_AUTHORISATION_TASK_VISIBILITY=group` (see [Task
-  visibility](access-control.md#task-visibility)); the Helm chart of TESK
-  can't set it yet. With `owner`, tasks created before 1.2.0, which have
-  only the old creator label, are visible to nobody unless
-  `TESK_API_AUTHORISATION_LEGACY_USER_LABELS` is on (with `group`, team
-  admins and super admins still see them). No effect with the `noauth`
-  profile. During a rolling update, pods of the old version still answer
-  with the old rules: owner-only visibility holds once the rollout has
-  completed.
+        Removed (`TESK_API_AUTHORISATION_SERVICE_CLIENTS_…`) | Replaced by
+        --- | ---
+        `…_ENABLED` | nothing: listing a client accepts its tokens
+        `…_ISSUER` | `TESK_API_AUTH_ISSUERS_<i>_URL`
+        `…_CLIENTS` (JSON, also `…_CLIENT_IDS` and `…_AUDIENCE` of 2.0.0) | `TESK_API_AUTH_ISSUERS_<i>_SERVICECLIENTS_<j>_CLIENTID`, and `…_ALLOWANYAUDIENCE` instead of `allowAnyAudience`
+        `…_JWKS_URI` | `TESK_API_AUTH_ISSUERS_<i>_JWKSURI`
+        `…_CLIENT_CLAIM` | `TESK_API_AUTH_ISSUERS_<i>_CLIENTCLAIM`
+        `…_REQUIRE_ACCESS_TOKEN_TYPE` | `TESK_API_AUTH_REQUIRE_ACCESS_TOKEN_TYPE` (for all tokens)
+        `…_REQUIRE_CLIENT_SUBJECT` | nothing: a client's own token has the client ID as `sub`
+        `…_CLOCK_SKEW_SECONDS` | `TESK_API_AUTH_CLOCK_SKEW_SECONDS` (for all tokens)
+
+        For example:
+
+        ```bash
+        # 2.0.0
+        TESK_API_AUTHORISATION_SERVICE_CLIENTS_ENABLED=true
+        TESK_API_AUTHORISATION_SERVICE_CLIENTS_ISSUER=https://login.aai.lifescience-ri.eu/oidc/
+        TESK_API_AUTHORISATION_SERVICE_CLIENTS_CLIENT_IDS=gateway
+        TESK_API_AUTHORISATION_SERVICE_CLIENTS_AUDIENCE=https://tesk.example.org
+        # 2.1.0
+        TESK_API_AUTH_ISSUERS_0_URL=https://login.aai.lifescience-ri.eu/oidc/
+        TESK_API_AUTH_ISSUERS_0_AUDIENCES=<portal client ID>
+        TESK_API_AUTH_ISSUERS_0_SERVICECLIENTS_0_CLIENTID=gateway
+        ```
+
+        With the `auth` profile, service clients listed under no issuer
+        (`TESK_API_AUTH_SERVICE_CLIENTS_*`) stop TESK API from starting too.
+    * **Audiences of service clients:** a client's own token is accepted only
+      with the client's own ID in its `aud` (before: any of the audiences
+      listed for it, or any audience without `…_AUDIENCE`). Register each
+      service client at your provider so that its tokens name its own client
+      ID as audience. `…_ALLOWANYAUDIENCE=true` accepts the client's tokens
+      whatever their audience, but also tokens meant for other services (so
+      a token leaked from or replayed by another service works at TESK API):
+      use it only for testing or while setting up a federation, not in
+      production (TESK API logs a warning at startup for each such client;
+      see [Trust implications](access-control.md#trust-implications)).
+    * **Owners are `<iss>|<sub>`.** Callers are identified by the issuer and
+      the subject of their token together, for users and service clients
+      alike (see [Task creators](access-control.md#task-creators)); new tasks
+      record that owner ID. **Tasks from before the redesign are unreachable
+      (`404`); delete them.** Tasks created by earlier versions record the
+      bare `sub`, belong to nobody, and are missing from lists, and there is
+      no migration. Upgrade when no tasks run, or let running tasks end
+      first. Then list the tasks and their creators with `kubectl get jobs
+      -n <namespace> -l job-type=taskmaster --output
+      custom-columns='NAME:.metadata.name,CREATOR:.metadata.annotations.creator-user-id'`,
+      and delete those whose creator has no `|` (or none) by name, with
+      their executors' jobs and ConfigMaps (see "Deleted tasks" under [To
+      1.2.0](#to-120)), once nobody needs them, except those of
+      `anonymousUser`: with `noauth`, the owner stays `anonymousUser`, and
+      its tasks stay reachable with `noauth`.
+    * **`503 Service Unavailable`** answers a token whose issuer's keys
+      can't be fetched (before: `401 Unauthorized`), so that clients retry.
+    * **Tokens are ignored on public endpoints:** service info (unless
+      `TESK_API_SERVICE_INFO_PUBLIC` is `false`), the API description and the
+      Swagger UI answer with any token as without one (before: `401` with an
+      invalid token).
+    * **Delegated tokens** (with an `act` claim, from a token exchange) are
+      refused (`401`), until a later release accepts them.
+
+    For a downgrade to 2.0.0, restore the former settings, and the profile
+    `auth` if you used it; tasks created by 2.1.0 belong to nobody there.
+    During a rolling update, pods of 2.0.0 still check tokens at the user
+    info endpoint and stamp new tasks with the bare `sub`: tasks that they
+    create during the rollout are unreachable afterwards, like older ones.
+    Update with the `Recreate` strategy, or when nobody creates tasks, to
+    avoid that; the new rules hold once the rollout has completed. With the Helm chart of TESK, use a chart
+    release that renders the new settings.
+- **Group model removed (breaking, security).** TESK API has no groups,
+  teams, team admins or super admins any more, and no rights from a claim
+  of the user info
+  ([#225](https://github.com/elixir-cloud-aai/tesk-api/issues/225); see
+  [Authorisation](access-control.md#authorisation)). With the `auth`
+  profile:
+
+    * a decision service (AuthZEN, e.g.
+      [tes-authz](https://github.com/elixir-cloud-aai/tes-authz)) decides who
+      may create tasks, users and service clients alike: TESK API doesn't
+      start without `TESK_API_AUTHZ_DECISIONSERVICE_URL`. Deploy one with a
+      policy that allows those who created tasks before (e.g. members of
+      your groups, by `eduperson_entitlement` in
+      `TESK_API_AUTHZ_DECISIONSERVICE_CLAIMS`) before you upgrade; see
+      [Decision service](access-control.md#decision-service);
+    * every caller gets, lists and cancels only the tasks that it created,
+      whatever its groups: requests for other users' tasks give `404 Not
+      Found`, as for missing tasks (before: `403 Forbidden`), and lists
+      leave them out. Handle stuck or abusive tasks through Kubernetes (e.g.
+      with `kubectl`). If you need more (e.g. an admin view), you can let
+      the decision service decide getting, listing and cancelling, each on
+      its own (`TESK_API_AUTHZ_OPERATIONS`, failing closed or open with
+      `TESK_API_AUTHZ_FAILURE_<OPERATION>`), with a policy of your own; see
+      [Further operations](access-control.md#further-operations). The
+      default (`create` only) keeps the rule above, and a decision service
+      that is down then blocks creating tasks only;
+    * tasks created before 1.2.0, which have only the old creator label
+      `creator-user-id`, belong to nobody: there is no migration (nor for
+      later tasks, see above);
+    * the tag `GROUP_NAME` is a tag like any other, new tasks get no label or
+      annotation `creator-group-name`, and `logs[0].metadata` has no
+      `GROUP_NAME`.
+
+    All settings of the group model are removed:
+    `TESK_API_AUTHORISATION_GROUPS_CLAIM`, `…_GROUP_PREFIX`,
+    `…_GROUP_SUFFIX`, `…_DELIMITER`, `…_PARENT_GROUP`, `…_ENV_SUBGROUP`,
+    `…_BASE_GROUP`, `…_ADMIN_SUBGROUP`, `…_CLAIM_ENABLED`, `…_CLAIM_NAME`,
+    `…_CLAIM_VALUES`, `…_LEGACY_USER_LABELS` and `…_TASK_VISIBILITY`, and
+    any other setting under `tesk.api.authorisation` (the service clients'
+    too, see above). With one of them still set,
+    in any profile (also to an empty value: remove them), TESK API doesn't
+    start, and names the setting. With the Helm chart of TESK, use a chart
+    release that no longer renders them.
+
+    With the `noauth` profile, every caller is `anonymousUser`, the creator
+    of all tasks created without authentication, and gets, lists and
+    cancels only those: tasks created with the `auth` profile are no longer
+    visible with `noauth`. During a rolling update, pods of the old version
+    still answer with the group rules: the new rules hold once the rollout
+    has completed. For a downgrade, restore the removed settings; tasks
+    created meanwhile have no team.
 - **`/v2/api-docs` is gone.** The alias of the API description at its
   former path, deprecated in 2.0.0, is removed
   ([#188](https://github.com/elixir-cloud-aai/tesk-api/issues/188)):
@@ -106,22 +197,9 @@ Read all of the items below before you upgrade; from 1.2.0, also those of
   taskmaster set the limits to the requests; with `cpu_cores`, there was no
   memory limit, or a `LimitRange`'s default, which could be below the
   request, so that the executor never started; see
-  [tesk-core#160](https://github.com/elixir-cloud-aai/tesk-core/issues/160)).
-- **Team names in labels.** Members of teams whose names aren't valid
-  Kubernetes label values (e.g. `BioHackCloud%20Admins` from LS Login, names
-  with other characters than `[A-Za-z0-9._-]`, or longer than 63
-  characters) can create and list tasks; before, both failed with `500
-  Internal Server Error`
-  ([#216](https://github.com/elixir-cloud-aai/tesk-api/issues/216)). Tasks
-  get the team name in the annotation `creator-group-name`, and the label of
-  that name is a hash for such names (see [Task
-  creators](access-control.md#task-creators)). Other team names are labelled
-  as before, so existing tasks keep their teams. To select the tasks of
-  such a team with `kubectl`, use the hash (e.g. `kubectl get jobs -l
-  creator-group-name=sha256-$(printf %s 'BioHackCloud%20Admins' | sha256sum
-  | cut -c1-32)`), or read the annotation. After a downgrade to 2.0.0 or
-  earlier, tasks of teams with hashed labels are visible to super admins
-  only.
+  [tesk-core#160](https://github.com/elixir-cloud-aai/tesk-core/issues/160),
+  [#234](https://github.com/elixir-cloud-aai/tesk-api/issues/234) and
+  [Limit ranges](configuration.md#limit-ranges)).
 - **Security contexts.** New settings give the taskmaster's and the
   executors' pods and containers security contexts, e.g. for namespaces
   that enforce the `restricted` Pod Security Standard
@@ -520,8 +598,8 @@ What's new:
 - **Authorisation without groups.** With the `auth` profile, TESK API can
   authorise users by a claim of the user info instead of group membership
   (`TESK_API_AUTHORISATION_CLAIM_ENABLED`, `TESK_API_AUTHORISATION_CLAIM_NAME`
-  and `TESK_API_AUTHORISATION_CLAIM_VALUES`; see [Authorisation without
-  groups](access-control.md#authorisation-without-groups)). It is off by
+  and `TESK_API_AUTHORISATION_CLAIM_VALUES`; removed in 2.1.0 with the
+  group model, see [To 2.1.0](#to-210)). It is off by
   default, so nothing changes unless you turn it on; read its security
   implications first. The Helm chart of TESK sets them with `auth.claim`
   (`enabled`, `name` and `values`; from chart 0.3.0).
@@ -529,8 +607,8 @@ What's new:
   admin groups, it compares the group settings
   (`TESK_API_AUTHORISATION_GROUP_PREFIX`, `…_PARENT_GROUP`,
   `…_ENV_SUBGROUP`, `…_BASE_GROUP`, `…_DELIMITER`, `…_ADMIN_SUBGROUP` and
-  `…_GROUP_SUFFIX`) as plain text (see [Access
-  control](access-control.md#configuration)). Before, they were used as
+  `…_GROUP_SUFFIX`) as plain text (these settings are removed in 2.1.0,
+  see [To 2.1.0](#to-210)). Before, they were used as
   regular expressions, so that characters such as the `.` in the default
   prefix and suffix matched any character. With plain group names, as in the
   defaults, nothing changes. If a setting relied on a pattern (e.g. `(A|B)`

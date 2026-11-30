@@ -15,6 +15,9 @@ import com.github.tomakehurst.wiremock.client.WireMock;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import io.kubernetes.client.openapi.ApiClient;
 import io.kubernetes.client.util.Config;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -28,14 +31,18 @@ import org.springframework.security.core.userdetails.UserDetailsService;
 import org.springframework.security.provisioning.InMemoryUserDetailsManager;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
 import uk.ac.ebi.tsc.tesk.k8s.convert.CreatorLabels;
-import uk.ac.ebi.tsc.tesk.k8s.convert.GroupLabels;
 
 /**
- * Integration testing of security (authentication and authorisation using OIDC and Elixir groups)
- * Kubernetes API and OIDC userInfo endpoint are WireMocked. With group visibility of tasks
- * (tesk.api.authorisation.task-visibility=group); owner-only visibility, the default, is tested in
- * {@link TaskVisibilityOwnerAuthIT}
+ * Integration testing of security without the group model (issue #225) with tokens validated by
+ * TESK API itself (#227): users get, list and cancel only the tasks they created, identified by
+ * {@code <iss>|<sub>} of their tokens, whatever groups they have; the decision service (mocked,
+ * here denying everything) decides who may create tasks. Tasks from before the redesign, owned by a
+ * bare {@code sub}, are nobody's. The issuer (discovery, keys) and the Kubernetes API are
+ * WireMocked; both fail on unmatched requests, so a request that should not reach Kubernetes fails
+ * the test if it does. The full caller x operation matrix is in the access matrix suite
+ * (accessmatrix).
  *
  * @author Ania Niewielska &lt;aniewielska@ebi.ac.uk&gt;
  */
@@ -44,9 +51,10 @@ import uk.ac.ebi.tsc.tesk.k8s.convert.GroupLabels;
 @TestPropertySource(
         locations = {"classpath:application.properties"},
         properties = {
-            "security.oauth2.resource.user-info-uri = http://localhost:8090",
             "spring.profiles.active=auth",
-            "tesk.api.authorisation.task-visibility=group"
+            TestIssuer.ISSUER_URL,
+            TestIssuer.AUDIENCES,
+            TestIssuer.DECISION_SERVICE
         })
 public class AuthIT {
 
@@ -55,9 +63,9 @@ public class AuthIT {
     @Autowired private UserDetailsService userDetailsService;
 
     @RegisterExtension
-    public WireMockExtension mockElixir =
+    public WireMockExtension mockIssuer =
             WireMockExtension.newInstance()
-                    .options(wireMockConfig().port(8090))
+                    .options(wireMockConfig().port(TestIssuer.PORT))
                     .failOnUnmatchedRequests(true)
                     .build();
 
@@ -71,312 +79,120 @@ public class AuthIT {
                     .failOnUnmatchedRequests(true)
                     .build();
 
+    /** The decision service, which denies every request */
+    @RegisterExtension
+    public WireMockExtension mockDecisionService =
+            WireMockExtension.newInstance()
+                    .options(wireMockConfig().port(TestIssuer.DECISION_SERVICE_PORT))
+                    .failOnUnmatchedRequests(true)
+                    .build();
+
     @TestConfiguration
     static class KubernetesClientMock {
         @Bean
         @Primary
         public ApiClient kubernetesApiClient() {
-
             return Config.fromUrl("http://localhost:9000", false);
         }
     }
 
+    /** The token of the requests */
+    private String token;
+
+    @BeforeEach
+    public void stubIssuer() {
+        TestIssuer.stub(mockIssuer);
+        mockDecisionService.givenThat(
+                WireMock.post("/access/v1/evaluation").willReturn(okJson("{\"decision\": false}")));
+    }
+
+    /** The requests are sent with a token of {@code sub} */
+    private void as(String sub) {
+        this.token = TestIssuer.userToken(sub);
+    }
+
+    private ResultActions createTask(String path) throws Exception {
+        return this.mvc.perform(
+                post(TASK_URL)
+                        .content(getFileContentFromResources(path))
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .accept(MediaType.APPLICATION_JSON));
+    }
+
+    private void expectGetTask(int status) throws Exception {
+        for (String view : new String[] {"MINIMAL", "BASIC", "FULL"}) {
+            this.mvc
+                    .perform(
+                            get(TASK_URL + "/{id}?view=" + view, "task-123")
+                                    .header("Authorization", "Bearer " + token))
+                    .andExpect(status().is(status));
+        }
+    }
+
+    private ResultActions cancelTask() throws Exception {
+        return this.mvc.perform(
+                post(TASK_URL + "/{id}:cancel", "task-123")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .accept(MediaType.APPLICATION_JSON)
+                        .header("Authorization", "Bearer " + token));
+    }
+
+    /**
+     * Kubernetes lists, for the hash label of {@code owner}, the jobs of list/taskmasters.json,
+     * those of user 123 as created by {@code creator} (those of 124 stay someone else's)
+     */
+    private void mockList(String owner, String creator) throws Exception {
+        String json =
+                Files.readString(
+                                Path.of(
+                                        "src/integration-test/resources/__files/list/taskmasters.json"))
+                        .replace(CreatorLabels.hash("123"), CreatorLabels.hash(creator))
+                        .replace(
+                                "\"creator-user-id\": \"123\"",
+                                "\"creator-user-id\": \"" + creator + "\"");
+        mockKubernetes.givenThat(
+                WireMock.get(
+                                "/apis/batch/v1/namespaces/default/jobs?labelSelector=job-type%3Dtaskmaster"
+                                        + "%2Ccreator-user-hash%3D"
+                                        + CreatorLabels.hash(owner)
+                                        + "&limit=256")
+                        .willReturn(okJson(json)));
+        MockUtil.mockListTaskKubernetesResponses(this.mockKubernetes);
+    }
+
+    private void expectList(int expectedLength) throws Exception {
+        for (String view : new String[] {"MINIMAL", "BASIC", "FULL"}) {
+            this.mvc
+                    .perform(
+                            get(TASK_URL + "?view=" + view)
+                                    .header("Authorization", "Bearer " + token))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.tasks.length()").value(expectedLength));
+        }
+    }
+
+    /**
+     * The decision service denies creating tasks: 403, after one evaluation per request; nothing
+     * reaches Kubernetes
+     */
     @Test
-    public void admin_createTask() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"123\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI#perun.elixir-czech.cz\", \"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:ADMIN#perun.elixir-czech.cz\"]}")));
-
-        mockKubernetes.givenThat(
-                WireMock.post("/apis/batch/v1/namespaces/default/jobs")
-                        .withRequestBody(
-                                matchingJsonPath(
-                                        "$.metadata.labels['creator-group-name']", absent()))
-                        .withRequestBody(
-                                matchingJsonPath(
-                                        "$.metadata.labels[?(@.creator-user-hash == 'a665a45920422f9d417e4867efdc4fb8')]"))
-                        .willReturn(okJson("{\"metadata\":{\"name\":\"task-fe99716a\"}}")));
-
-        mockKubernetes.givenThat(
-                WireMock.post(WireMock.urlPathEqualTo("/api/v1/namespaces/default/configmaps"))
-                        .willReturn(okJson("{\"metadata\":{\"name\":\"task-fe99716a\"}}")));
-
-        String path = "fromTesToK8s_minimal/task.json";
-        this.mvc
-                .perform(
-                        post(TASK_URL)
-                                .content(getFileContentFromResources(path))
-                                .header("Authorization", "Bearer BAR")
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .accept(MediaType.APPLICATION_JSON))
-                .andExpect(status().isOk());
+    public void createTask_deniedByTheDecisionService() throws Exception {
+        as("123");
+        createTask("fromTesToK8s_minimal/task.json").andExpect(status().isForbidden());
+        createTask("fromTesToK8s/task.json").andExpect(status().isForbidden());
+        mockDecisionService.verify(2, postRequestedFor(urlEqualTo("/access/v1/evaluation")));
+        mockKubernetes.verify(0, anyRequestedFor(anyUrl()));
     }
 
     @Test
-    public void adminAndMember_createTask() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"123\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI#perun.elixir-czech.cz\", \"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:ADMIN#perun.elixir-czech.cz\", \"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:TEST#perun.elixir-czech.cz\"]}")));
-
-        mockKubernetes.givenThat(
-                WireMock.post("/apis/batch/v1/namespaces/default/jobs")
-                        .withRequestBody(
-                                matchingJsonPath(
-                                        "$.metadata.labels[?(@.creator-group-name == 'TEST')]"))
-                        .withRequestBody(
-                                matchingJsonPath(
-                                        "$.metadata.labels[?(@.creator-user-hash == 'a665a45920422f9d417e4867efdc4fb8')]"))
-                        .willReturn(okJson("{\"metadata\":{\"name\":\"task-fe99716a\"}}")));
-
-        mockKubernetes.givenThat(
-                WireMock.post(WireMock.urlPathEqualTo("/api/v1/namespaces/default/configmaps"))
-                        .willReturn(okJson("{\"metadata\":{\"name\":\"task-fe99716a\"}}")));
-
-        String path = "fromTesToK8s_minimal/task.json";
+    public void unauthenticated_createTask() throws Exception {
         this.mvc
                 .perform(
                         post(TASK_URL)
-                                .content(getFileContentFromResources(path))
-                                .header("Authorization", "Bearer BAR")
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .accept(MediaType.APPLICATION_JSON))
-                .andExpect(status().isOk());
-    }
-
-    @Test
-    public void adminChosenGroup_createTask() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"123\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI#perun.elixir-czech.cz\", \"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:ADMIN#perun.elixir-czech.cz\"]}")));
-
-        String path = "fromTesToK8s/task.json";
-        this.mvc
-                .perform(
-                        post(TASK_URL)
-                                .content(getFileContentFromResources(path))
-                                .header("Authorization", "Bearer BAR")
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .accept(MediaType.APPLICATION_JSON))
-                .andExpect(status().isForbidden());
-    }
-
-    @Test
-    public void authorizedUser_createTask() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"123\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI#perun.elixir-czech.cz\", \"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:TEST#perun.elixir-czech.cz\"]}")));
-
-        mockKubernetes.givenThat(
-                WireMock.post("/apis/batch/v1/namespaces/default/jobs")
-                        .withRequestBody(
-                                matchingJsonPath(
-                                        "$.metadata.labels[?(@.creator-group-name == 'TEST')]"))
-                        .withRequestBody(
-                                matchingJsonPath(
-                                        "$.metadata.labels[?(@.creator-user-hash == 'a665a45920422f9d417e4867efdc4fb8')]"))
-                        .willReturn(okJson("{\"metadata\":{\"name\":\"task-fe99716a\"}}")));
-
-        mockKubernetes.givenThat(
-                WireMock.post(WireMock.urlPathEqualTo("/api/v1/namespaces/default/configmaps"))
-                        .willReturn(okJson("{\"metadata\":{\"name\":\"task-fe99716a\"}}")));
-
-        String path = "fromTesToK8s_minimal/task.json";
-        this.mvc
-                .perform(
-                        post(TASK_URL)
-                                .content(getFileContentFromResources(path))
-                                .header("Authorization", "Bearer BAR")
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .accept(MediaType.APPLICATION_JSON))
-                .andExpect(status().isOk());
-    }
-
-    @Test
-    public void multiGroups_createTask() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"123\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI#perun.elixir-czech.cz\", \"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:TEST#perun.elixir-czech.cz\", \"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:ABC#perun.elixir-czech.cz\"]}")));
-
-        mockKubernetes.givenThat(
-                WireMock.post("/apis/batch/v1/namespaces/default/jobs")
-                        .withRequestBody(
-                                matchingJsonPath(
-                                        "$.metadata.labels[?(@.creator-user-hash == 'a665a45920422f9d417e4867efdc4fb8')]"))
-                        .willReturn(okJson("{\"metadata\":{\"name\":\"task-fe99716a\"}}")));
-
-        mockKubernetes.givenThat(
-                WireMock.post(WireMock.urlPathEqualTo("/api/v1/namespaces/default/configmaps"))
-                        .willReturn(okJson("{\"metadata\":{\"name\":\"task-fe99716a\"}}")));
-
-        String path = "fromTesToK8s_minimal/task.json";
-        this.mvc
-                .perform(
-                        post(TASK_URL)
-                                .content(getFileContentFromResources(path))
-                                .header("Authorization", "Bearer BAR")
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .accept(MediaType.APPLICATION_JSON))
-                .andExpect(status().isOk());
-    }
-
-    @Test
-    public void chosenGroup_createTask() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"123\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI#perun.elixir-czech.cz\", \"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:TEST#perun.elixir-czech.cz\", \"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:ABC#perun.elixir-czech.cz\"]}")));
-
-        mockKubernetes.givenThat(
-                WireMock.post("/apis/batch/v1/namespaces/default/jobs")
-                        .withRequestBody(
-                                matchingJsonPath(
-                                        "$.metadata.labels[?(@.creator-user-hash == 'a665a45920422f9d417e4867efdc4fb8')]"))
-                        .withRequestBody(
-                                matchingJsonPath(
-                                        "$.metadata.labels[?(@.creator-group-name == 'ABC')]"))
-                        .willReturn(okJson("{\"metadata\":{\"name\":\"task-fe99716a\"}}")));
-
-        mockKubernetes.givenThat(
-                WireMock.post(WireMock.urlPathEqualTo("/api/v1/namespaces/default/configmaps"))
-                        .willReturn(okJson("{\"metadata\":{\"name\":\"task-fe99716a\"}}")));
-
-        mockKubernetes.givenThat(
-                WireMock.get("/api/v1/namespaces/default/limitranges")
-                        .willReturn(okJson("{\"metadata\":{\"name\":\"core-resource-limits\"}}")));
-
-        String path = "fromTesToK8s/task.json";
-        this.mvc
-                .perform(
-                        post(TASK_URL)
-                                .content(getFileContentFromResources(path))
-                                .header("Authorization", "Bearer BAR")
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .accept(MediaType.APPLICATION_JSON))
-                .andExpect(status().isOk());
-    }
-
-    @Test
-    public void wrongChosenGroup_createTask() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"123\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI#perun.elixir-czech.cz\", \"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:TEST#perun.elixir-czech.cz\", \"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:XYZ#perun.elixir-czech.cz\"]}")));
-
-        String path = "fromTesToK8s/task.json";
-        this.mvc
-                .perform(
-                        post(TASK_URL)
-                                .content(getFileContentFromResources(path))
-                                .header("Authorization", "Bearer BAR")
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .accept(MediaType.APPLICATION_JSON))
-                .andExpect(status().isForbidden());
-    }
-
-    @Test
-    public void unauthenicated_createTask() throws Exception {
-
-        String path = "fromTesToK8s_minimal/task.json";
-        this.mvc
-                .perform(
-                        post(TASK_URL)
-                                .content(getFileContentFromResources(path))
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .accept(MediaType.APPLICATION_JSON))
+                                .content(getFileContentFromResources("fromTesToK8s/task.json"))
+                                .contentType(MediaType.APPLICATION_JSON))
                 .andExpect(status().isUnauthorized());
-    }
-
-    @Test
-    public void differentGroup_createTask() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\":\"123\",\"eduperson_entitlement\":[\"urn:geant:elixir-europe.org:group:elixir:different#perun.elixir-czech.cz\"]}")));
-
-        String path = "fromTesToK8s_minimal/task.json";
-        this.mvc
-                .perform(
-                        post(TASK_URL)
-                                .content(getFileContentFromResources(path))
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .header("Authorization", "Bearer BAR")
-                                .accept(MediaType.APPLICATION_JSON))
-                .andExpect(status().isForbidden());
-    }
-
-    @Test
-    public void noGroups_createTask() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(okJson("{\"sub\":\"123\",\"eduperson_entitlement\":[]}")));
-
-        String path = "fromTesToK8s_minimal/task.json";
-        this.mvc
-                .perform(
-                        post(TASK_URL)
-                                .content(getFileContentFromResources(path))
-                                .header("Authorization", "Bearer BAR")
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .accept(MediaType.APPLICATION_JSON))
-                .andExpect(status().isForbidden());
-    }
-
-    @Test
-    public void noGroupsScope_createTask() throws Exception {
-
-        mockElixir.givenThat(WireMock.get("/").willReturn(okJson("{\"sub\":\"123\"}")));
-
-        String path = "fromTesToK8s_minimal/task.json";
-        this.mvc
-                .perform(
-                        post(TASK_URL)
-                                .content(getFileContentFromResources(path))
-                                .header("Authorization", "Bearer BAR")
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .accept(MediaType.APPLICATION_JSON))
-                .andExpect(status().isForbidden());
-    }
-
-    @Test
-    public void wrongGroupPrefix_createTask() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\":\"123\",\"eduperson_entitlement\":[\"GA4GH:GA4GH-CAP:EBI#perun.elixir-czech.cz\"]}")));
-
-        String path = "fromTesToK8s_minimal/task.json";
-        this.mvc
-                .perform(
-                        post(TASK_URL)
-                                .content(getFileContentFromResources(path))
-                                .header("Authorization", "Bearer BAR")
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .accept(MediaType.APPLICATION_JSON))
-                .andExpect(status().isForbidden());
     }
 
     @Test
@@ -390,332 +206,106 @@ public class AuthIT {
     }
 
     @Test
-    public void authorized_getTask() throws Exception {
+    public void unauthenticated_getList() throws Exception {
+        this.mvc.perform(get(TASK_URL)).andExpect(status().isUnauthorized());
+    }
 
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"123\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI#perun.elixir-czech.cz\", \"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:TEST#perun.elixir-czech.cz\"]}")));
-
-        MockUtil.mockGetTaskKubernetesResponses(this.mockKubernetes);
-
-        this.mvc
-                .perform(get(TASK_URL + "/{id}", "task-123").header("Authorization", "Bearer BAR"))
-                .andExpect(status().isOk());
-
+    /** The creator gets the task; its log names the owner ID {@code <iss>|<sub>} */
+    @Test
+    public void creator_getTask() throws Exception {
+        MockUtil.mockOwnTaskKubernetesResponses(this.mockKubernetes, TestIssuer.owner("123"));
+        as("123");
+        expectGetTask(200);
         this.mvc
                 .perform(
                         get(TASK_URL + "/{id}?view=BASIC", "task-123")
-                                .header("Authorization", "Bearer BAR"))
-                .andExpect(status().isOk());
-        this.mvc
-                .perform(
-                        get(TASK_URL + "/{id}?view=FULL", "task-123")
-                                .header("Authorization", "Bearer BAR"))
-                .andExpect(status().isOk());
+                                .header("Authorization", "Bearer " + token))
+                .andExpect(jsonPath("$.logs[0].metadata.USER_ID").value(TestIssuer.owner("123")))
+                .andExpect(jsonPath("$.logs[0].metadata.GROUP_NAME").doesNotExist());
     }
 
+    /** Anyone else doesn't find the task: 404, as for a missing one */
     @Test
-    public void authorized_cancelTask() throws Exception {
+    public void nonCreator_getTask_isNotFound() throws Exception {
+        MockUtil.mockOwnTaskKubernetesResponses(this.mockKubernetes, TestIssuer.owner("123"));
+        as("124");
+        expectGetTask(404);
+    }
 
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"123\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI#perun.elixir-czech.cz\", \"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:TEST#perun.elixir-czech.cz\"]}")));
+    /** IDs that the old label encoding merged are told apart (issue #119) */
+    @Test
+    public void similarIds_getTask() throws Exception {
+        MockUtil.mockOwnTaskKubernetesResponses(this.mockKubernetes, TestIssuer.owner("a@b"));
+        as("a_b");
+        expectGetTask(404);
+        as("a@b");
+        expectGetTask(200);
+    }
 
-        MockUtil.mockGetTaskKubernetesResponses(this.mockKubernetes);
+    /** Tasks with only the old label belong to nobody (issues #119, #225) */
+    @Test
+    public void legacyLabel_getTask_isNotFound() throws Exception {
+        MockUtil.mockLegacyTaskKubernetesResponses(this.mockKubernetes, "123");
+        as("123");
+        expectGetTask(404);
+    }
 
-        this.mvc
-                .perform(
-                        post(TASK_URL + "/{id}:cancel", "task-123")
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .accept(MediaType.APPLICATION_JSON)
-                                .header("Authorization", "Bearer BAR"))
+    /**
+     * Tasks from before the redesign, owned by the bare {@code sub} of their creator, are nobody's
+     * now (#227, D-409): their creator doesn't get or cancel them (404), nor finds them in the list
+     */
+    @Test
+    public void bareSubTask_isNobodys() throws Exception {
+        MockUtil.mockOwnTaskKubernetesResponses(this.mockKubernetes, "123");
+        as("123");
+        expectGetTask(404);
+        cancelTask().andExpect(status().isNotFound());
+        mockKubernetes.verify(0, patchRequestedFor(anyUrl()));
+        // also if Kubernetes listed them for the owner's selector
+        mockList(TestIssuer.owner("123"), "123");
+        expectList(0);
+    }
+
+    /** Authorised to cancel the own task; it isn't running, hence 400 */
+    @Test
+    public void creator_cancelTask() throws Exception {
+        MockUtil.mockOwnTaskKubernetesResponses(this.mockKubernetes, TestIssuer.owner("123"));
+        as("123");
+        cancelTask()
                 .andExpect(status().isBadRequest())
                 .andExpect(
                         jsonPath("$.message")
                                 .value("Job with ID=task-123 has no pods in RUNNING status."));
     }
 
+    /** Anyone else doesn't find the task, and nothing is changed */
     @Test
-    public void nonauthorized_cancelTask() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"124\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI#perun.elixir-czech.cz\", \"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:TEST#perun.elixir-czech.cz\"]}")));
-
-        MockUtil.mockGetTaskKubernetesResponses(this.mockKubernetes);
-
-        this.mvc
-                .perform(
-                        post(TASK_URL + "/{id}:cancel", "task-123")
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .accept(MediaType.APPLICATION_JSON)
-                                .header("Authorization", "Bearer BAR"))
-                .andExpect(status().isForbidden());
-    }
-
-    @Test
-    public void memberNonAuthor_getTask() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"124\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI#perun.elixir-czech.cz\", \"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:TEST#perun.elixir-czech.cz\"]}")));
-
-        MockUtil.mockGetTaskKubernetesResponses(this.mockKubernetes);
-
-        this.mvc
-                .perform(get(TASK_URL + "/{id}", "task-123").header("Authorization", "Bearer BAR"))
-                .andExpect(status().isForbidden());
-        this.mvc
-                .perform(
-                        get(TASK_URL + "/{id}?view=BASIC", "task-123")
-                                .header("Authorization", "Bearer BAR"))
-                .andExpect(status().isForbidden());
-        this.mvc
-                .perform(
-                        get(TASK_URL + "/{id}?view=FULL", "task-123")
-                                .header("Authorization", "Bearer BAR"))
-                .andExpect(status().isForbidden());
-    }
-
-    @Test
-    public void adminNonAuthor_getTask() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"124\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI#perun.elixir-czech.cz\", \"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:TEST:ADMIN#perun.elixir-czech.cz\"]}")));
-
-        MockUtil.mockGetTaskKubernetesResponses(this.mockKubernetes);
-
-        this.mvc
-                .perform(get(TASK_URL + "/{id}", "task-123").header("Authorization", "Bearer BAR"))
-                .andExpect(status().isOk());
-        this.mvc
-                .perform(
-                        get(TASK_URL + "/{id}?view=BASIC", "task-123")
-                                .header("Authorization", "Bearer BAR"))
-                .andExpect(status().isOk());
-        this.mvc
-                .perform(
-                        get(TASK_URL + "/{id}?view=FULL", "task-123")
-                                .header("Authorization", "Bearer BAR"))
-                .andExpect(status().isOk());
-    }
-
-    @Test
-    public void authorNonMember_getTask() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"123\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI#perun.elixir-czech.cz\"]}")));
-
-        MockUtil.mockGetTaskKubernetesResponses(this.mockKubernetes);
-
-        this.mvc
-                .perform(get(TASK_URL + "/{id}", "task-123").header("Authorization", "Bearer BAR"))
-                .andExpect(status().isForbidden());
-        this.mvc
-                .perform(
-                        get(TASK_URL + "/{id}?view=BASIC", "task-123")
-                                .header("Authorization", "Bearer BAR"))
-                .andExpect(status().isForbidden());
-        this.mvc
-                .perform(
-                        get(TASK_URL + "/{id}?view=FULL", "task-123")
-                                .header("Authorization", "Bearer BAR"))
-                .andExpect(status().isForbidden());
-    }
-
-    @Test
-    public void superAdmin_getTask() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"xyz\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:ADMIN#perun.elixir-czech.cz\"]}")));
-
-        MockUtil.mockGetTaskKubernetesResponses(this.mockKubernetes);
-
-        this.mvc
-                .perform(get(TASK_URL + "/{id}", "task-123").header("Authorization", "Bearer BAR"))
-                .andExpect(status().isOk());
-        this.mvc
-                .perform(
-                        get(TASK_URL + "/{id}?view=BASIC", "task-123")
-                                .header("Authorization", "Bearer BAR"))
-                .andExpect(status().isOk());
-        this.mvc
-                .perform(
-                        get(TASK_URL + "/{id}?view=FULL", "task-123")
-                                .header("Authorization", "Bearer BAR"))
-                .andExpect(status().isOk());
-    }
-
-    @Test
-    public void member_getList() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"123\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI#perun.elixir-czech.cz\",\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:TEST#perun.elixir-czech.cz\"]}")));
-
-        mockKubernetes.givenThat(
-                WireMock.get(
-                                "/apis/batch/v1/namespaces/default/jobs?labelSelector=job-type%3Dtaskmaster"
-                                        + "%2Ccreator-group-name%20in%20%28TEST%29%2Ccreator-user-hash%3Da665a45920422f9d417e4867efdc4fb8"
-                                        + "&limit=256")
-                        .willReturn(aResponse().withBodyFile("list/taskmasters.json")));
-        MockUtil.mockListTaskKubernetesResponses(this.mockKubernetes);
-
-        // only the own tasks (task-123 and task-125), also if Kubernetes returned others
-        performListTask(2);
-    }
-
-    @Test
-    public void superAdmin_getList() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"123\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:ADMIN#perun.elixir-czech.cz\"]}")));
-
-        mockKubernetes.givenThat(
-                WireMock.get(
-                                "/apis/batch/v1/namespaces/default/jobs?labelSelector=job-type%3Dtaskmaster"
-                                        + "&limit=256")
-                        .willReturn(aResponse().withBodyFile("list/taskmasters.json")));
-        MockUtil.mockListTaskKubernetesResponses(this.mockKubernetes);
-
-        performListTask(4);
-    }
-
-    @Test
-    public void groupAdmin_getList() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"123\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:TEST:ADMIN#perun.elixir-czech.cz\"]}")));
-
-        mockKubernetes.givenThat(
-                WireMock.get(
-                                "/apis/batch/v1/namespaces/default/jobs?labelSelector=job-type%3Dtaskmaster"
-                                        + "%2Ccreator-group-name%20in%20%28TEST%29"
-                                        + "&limit=256")
-                        .willReturn(aResponse().withBodyFile("list/taskmasters.json")));
-        MockUtil.mockListTaskKubernetesResponses(this.mockKubernetes);
-
-        // the tasks of the group TEST, and the own task-125 of the group ABC, which Kubernetes
-        // wouldn't return for this selector
-        performListTask(3);
-    }
-
-    @Test
-    public void mixed_getList() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"123\",  \"eduperson_entitlement\" : [\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:ABC:ADMIN#perun.elixir-czech.cz\",\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP:EBI:TEST#perun.elixir-czech.cz\"]}")));
-
-        mockKubernetes.givenThat(
-                WireMock.get(
-                                "/apis/batch/v1/namespaces/default/jobs?labelSelector=job-type%3Dtaskmaster"
-                                        + "%2Ccreator-group-name%20in%20%28TEST%2CABC%29"
-                                        + "&limit=256")
-                        .willReturn(aResponse().withBodyFile("list/taskmasters.json")));
-        MockUtil.mockListTaskKubernetesResponses(this.mockKubernetes);
-
-        performListTask(3);
-    }
-
-    @Test
-    public void unauthenticated_getList() throws Exception {
-
-        this.mvc
-                .perform(get(TASK_URL).header("Authorization", "different BAR"))
-                .andExpect(status().isUnauthorized());
-        this.mvc
-                .perform(get(TASK_URL + "?view=BASIC").header("Different", "Bearer BAR"))
-                .andExpect(status().isUnauthorized());
-        this.mvc.perform(get(TASK_URL + "?view=FULL")).andExpect(status().isUnauthorized());
-    }
-
-    @Test
-    public void nonmember_getList() throws Exception {
-
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"123\",  \"eduperson_entitlement\" : [\"sth\",\"urn:geant:elixir-europe.org:group:elixir:GA4GH:GA4GH-CAP#perun.elixir-czech.cz\"]}")));
-
-        this.mvc
-                .perform(get(TASK_URL).header("Authorization", "Bearer BAR"))
-                .andExpect(status().isForbidden());
-        this.mvc
-                .perform(get(TASK_URL + "?view=BASIC").header("Authorization", "Bearer BAR"))
-                .andExpect(status().isForbidden());
-        this.mvc
-                .perform(get(TASK_URL + "?view=FULL").header("Authorization", "Bearer BAR"))
-                .andExpect(status().isForbidden());
+    public void nonCreator_cancelTask_isNotFound() throws Exception {
+        MockUtil.mockOwnTaskKubernetesResponses(this.mockKubernetes, TestIssuer.owner("123"));
+        as("124");
+        cancelTask().andExpect(status().isNotFound());
+        mockKubernetes.verify(0, patchRequestedFor(anyUrl()));
+        mockKubernetes.verify(0, putRequestedFor(anyUrl()));
+        mockKubernetes.verify(0, deleteRequestedFor(anyUrl()));
     }
 
     /**
-     * Without tesk.api.authorisation.claim.enabled (the default), a claim doesn't authorise a user
-     * without groups (issue #78)
+     * The list holds the user's own tasks only (task-123 and task-125), also if Kubernetes returned
+     * others
      */
     @Test
-    public void claimWithoutGroups_settingOff() throws Exception {
+    public void getList_ownTasksOnly() throws Exception {
+        mockList(TestIssuer.owner("123"), TestIssuer.owner("123"));
+        as("123");
+        expectList(2);
+    }
 
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson(
-                                        "{\"sub\" : \"123\",  \"eduperson_assurance\" : [\"https://refeds.org/assurance/IAP/medium\"]}")));
-
-        this.mvc
-                .perform(
-                        post(TASK_URL)
-                                .content(
-                                        getFileContentFromResources(
-                                                "fromTesToK8s_minimal/task.json"))
-                                .header("Authorization", "Bearer BAR")
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .accept(MediaType.APPLICATION_JSON))
-                .andExpect(status().isForbidden());
-        this.mvc
-                .perform(get(TASK_URL).header("Authorization", "Bearer BAR"))
-                .andExpect(status().isForbidden());
-
-        // nor get or cancel the own task without a group
-        MockUtil.mockUngroupedTaskKubernetesResponses(this.mockKubernetes, "123");
-        this.mvc
-                .perform(get(TASK_URL + "/{id}", "task-123").header("Authorization", "Bearer BAR"))
-                .andExpect(status().isForbidden());
-        this.mvc
-                .perform(
-                        post(TASK_URL + "/{id}:cancel", "task-123")
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .accept(MediaType.APPLICATION_JSON)
-                                .header("Authorization", "Bearer BAR"))
-                .andExpect(status().isForbidden());
+    /** A user without tasks gets an empty list */
+    @Test
+    public void getList_noOwnTasks() throws Exception {
+        mockList(TestIssuer.owner("999"), TestIssuer.owner("123"));
+        as("999");
+        expectList(0);
     }
 
     @Test
@@ -734,218 +324,21 @@ public class AuthIT {
 
     @Test
     public void public_serviceInfo_withValidToken_isOk() throws Exception {
-        mockElixir.givenThat(
-                WireMock.get("/")
-                        .willReturn(
-                                okJson("{\"sub\" : \"123\",  \"eduperson_entitlement\" : []}")));
-
+        as("123");
         this.mvc
-                .perform(get(SERVICE_INFO_URL).header("Authorization", "Bearer BAR"))
+                .perform(get(SERVICE_INFO_URL).header("Authorization", "Bearer " + token))
                 .andExpect(status().isOk());
     }
 
+    /** Public service info ignores any token, also an invalid one, without asking the issuer */
     @Test
-    public void public_serviceInfo_withInvalidToken_isUnauthorized() throws Exception {
-        mockElixir.givenThat(WireMock.get("/").willReturn(unauthorized()));
-
-        this.mvc
-                .perform(get(SERVICE_INFO_URL).header("Authorization", "Bearer BAR"))
-                .andExpect(status().isUnauthorized());
-    }
-
-    private void userInfo(String sub, String... groups) {
-        StringBuilder json = new StringBuilder("{\"sub\" : \"" + sub + "\", ");
-        json.append("\"eduperson_entitlement\" : [");
-        for (int i = 0; i < groups.length; i++) {
-            json.append(i > 0 ? "," : "")
-                    .append("\"urn:geant:elixir-europe.org:group:elixir:")
-                    .append(groups[i])
-                    .append("#perun.elixir-czech.cz\"");
-        }
-        json.append("]}");
-        mockElixir.givenThat(WireMock.get("/").willReturn(okJson(json.toString())));
-    }
-
-    private void expectGetTask(int status) throws Exception {
-        for (String view : new String[] {"MINIMAL", "BASIC", "FULL"}) {
+    public void public_serviceInfo_withInvalidToken_isOk() throws Exception {
+        for (String header : new String[] {"Bearer BAR", "Bearer a b", "Bearer "}) {
             this.mvc
-                    .perform(
-                            get(TASK_URL + "/{id}?view=" + view, "task-123")
-                                    .header("Authorization", "Bearer BAR"))
-                    .andExpect(status().is(status));
-        }
-    }
-
-    /** IDs that the old label encoding merged are told apart (issue #119) */
-    @Test
-    public void similarIds_getTask() throws Exception {
-        MockUtil.mockGroupTaskKubernetesResponses(this.mockKubernetes, "TEST", "a@b");
-        userInfo("a_b", "GA4GH:GA4GH-CAP:EBI", "GA4GH:GA4GH-CAP:EBI:TEST");
-        expectGetTask(403);
-        userInfo("a@b", "GA4GH:GA4GH-CAP:EBI", "GA4GH:GA4GH-CAP:EBI:TEST");
-        expectGetTask(200);
-    }
-
-    /** IDs that aren't valid label values, e.g. longer than 63 characters, work (issue #119) */
-    @Test
-    public void longId_createAndGetTask() throws Exception {
-        StringBuilder id = new StringBuilder("user|");
-        for (int i = 0; i < 70; i++) {
-            id.append("x");
-        }
-        userInfo(id.toString(), "GA4GH:GA4GH-CAP:EBI", "GA4GH:GA4GH-CAP:EBI:TEST");
-        mockKubernetes.givenThat(
-                WireMock.post("/apis/batch/v1/namespaces/default/jobs")
-                        .withRequestBody(
-                                matchingJsonPath(
-                                        "$.metadata.labels[?(@.creator-user-hash == '"
-                                                + CreatorLabels.hash(id.toString())
-                                                + "')]"))
-                        .withRequestBody(
-                                matchingJsonPath(
-                                        "$.metadata.annotations[?(@.creator-user-id == '"
-                                                + id
-                                                + "')]"))
-                        .willReturn(okJson("{\"metadata\":{\"name\":\"task-fe99716a\"}}")));
-        mockKubernetes.givenThat(
-                WireMock.post(WireMock.urlPathEqualTo("/api/v1/namespaces/default/configmaps"))
-                        .willReturn(okJson("{\"metadata\":{\"name\":\"task-fe99716a\"}}")));
-        this.mvc
-                .perform(
-                        post(TASK_URL)
-                                .content(
-                                        getFileContentFromResources(
-                                                "fromTesToK8s_minimal/task.json"))
-                                .header("Authorization", "Bearer BAR")
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .accept(MediaType.APPLICATION_JSON))
-                .andExpect(status().isOk());
-
-        MockUtil.mockGroupTaskKubernetesResponses(this.mockKubernetes, "TEST", id.toString());
-        expectGetTask(200);
-        this.mvc
-                .perform(
-                        get(TASK_URL + "/{id}?view=BASIC", "task-123")
-                                .header("Authorization", "Bearer BAR"))
-                .andExpect(jsonPath("$.logs[0].metadata.USER_ID").value(id.toString()));
-    }
-
-    /**
-     * Teams whose names aren't valid label values (e.g. with a percent-encoded space, as LS Login
-     * gives them) and IDs that aren't either: tasks are created with valid label values and the
-     * full names in annotations, and got and listed by them (issue #216)
-     */
-    @Test
-    public void groupNamesThatAreNoLabelValues_createGetAndListTasks() throws Exception {
-        StringBuilder id = new StringBuilder("urn:user|");
-        for (int i = 0; i < 70; i++) {
-            id.append("x");
-        }
-        String[] groups = {
-            "BioHackCloud%20Admins",
-            "BioHackCloud Admins",
-            "ünïcödé",
-            // no comma: the groups claim is split at commas (see GroupNamesSecurityExtractor)
-            "x) in (y",
-            "Team.With.A.Rather.Long.Name.That.Goes.On.And.On.Beyond.Sixty-Three.Characters",
-        };
-        for (String group : groups) {
-            mockKubernetes.resetAll();
-            userInfo(id.toString(), "GA4GH:GA4GH-CAP:EBI", "GA4GH:GA4GH-CAP:EBI:" + group);
-            String labelValue = GroupLabels.value(group);
-            assertThat(labelValue).matches("(([A-Za-z0-9][-A-Za-z0-9_.]{0,61})?[A-Za-z0-9])?");
-            for (String path :
-                    new String[] {
-                        "/apis/batch/v1/namespaces/default/jobs",
-                        "/api/v1/namespaces/default/configmaps"
-                    }) {
-                mockKubernetes.givenThat(
-                        WireMock.post(WireMock.urlPathEqualTo(path))
-                                .withRequestBody(
-                                        matchingJsonPath(
-                                                "$.metadata.labels['creator-group-name']",
-                                                equalTo(labelValue)))
-                                .withRequestBody(
-                                        matchingJsonPath(
-                                                "$.metadata.annotations['creator-group-name']",
-                                                equalTo(group)))
-                                .withRequestBody(
-                                        matchingJsonPath(
-                                                "$.metadata.labels['creator-user-hash']",
-                                                equalTo(CreatorLabels.hash(id.toString()))))
-                                .willReturn(okJson("{\"metadata\":{\"name\":\"task-fe99716a\"}}")));
-            }
-            this.mvc
-                    .perform(
-                            post(TASK_URL)
-                                    .content(
-                                            getFileContentFromResources(
-                                                    "fromTesToK8s_minimal/task.json"))
-                                    .header("Authorization", "Bearer BAR")
-                                    .contentType(MediaType.APPLICATION_JSON)
-                                    .accept(MediaType.APPLICATION_JSON))
+                    .perform(get(SERVICE_INFO_URL).header("Authorization", header))
                     .andExpect(status().isOk());
-
-            MockUtil.mockGroupTaskKubernetesResponses(this.mockKubernetes, group, id.toString());
-            expectGetTask(200);
-            this.mvc
-                    .perform(
-                            get(TASK_URL + "/{id}?view=BASIC", "task-123")
-                                    .header("Authorization", "Bearer BAR"))
-                    .andExpect(jsonPath("$.logs[0].metadata.GROUP_NAME").value(group));
-
-            mockKubernetes.givenThat(
-                    WireMock.get(urlPathEqualTo("/apis/batch/v1/namespaces/default/jobs"))
-                            .withQueryParam(
-                                    "labelSelector",
-                                    equalTo(
-                                            "job-type=taskmaster,creator-group-name in ("
-                                                    + labelValue
-                                                    + "),creator-user-hash="
-                                                    + CreatorLabels.hash(id.toString())))
-                            .willReturn(
-                                    okJson(
-                                            MockUtil.jobList(
-                                                    MockUtil.taskmaster(group, id.toString())))));
-            MockUtil.mockListTaskKubernetesResponses(this.mockKubernetes);
-            performListTask(1);
         }
-    }
-
-    /**
-     * Tasks with only the old label belong to no user while
-     * tesk.api.authorisation.legacy-user-labels is off (the default); group admins and super admins
-     * still get them (issue #119)
-     */
-    @Test
-    public void legacyLabel_getTask() throws Exception {
-        MockUtil.mockLegacyTaskKubernetesResponses(this.mockKubernetes, "TEST", "123");
-        userInfo("123", "GA4GH:GA4GH-CAP:EBI", "GA4GH:GA4GH-CAP:EBI:TEST");
-        expectGetTask(403);
-        userInfo("124", "GA4GH:GA4GH-CAP:EBI:TEST:ADMIN");
-        expectGetTask(200);
-        userInfo("124", "GA4GH:GA4GH-CAP:EBI:ADMIN");
-        expectGetTask(200);
-        this.mvc
-                .perform(
-                        get(TASK_URL + "/{id}?view=BASIC", "task-123")
-                                .header("Authorization", "Bearer BAR"))
-                .andExpect(jsonPath("$.logs[0].metadata.USER_ID").value("123"));
-    }
-
-    private void performListTask(int expectedLength) throws Exception {
-        this.mvc
-                .perform(get(TASK_URL).header("Authorization", "Bearer BAR"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.tasks.length()").value(expectedLength));
-        this.mvc
-                .perform(get(TASK_URL + "?view=BASIC").header("Authorization", "Bearer BAR"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.tasks.length()").value(expectedLength));
-        this.mvc
-                .perform(get(TASK_URL + "?view=FULL").header("Authorization", "Bearer BAR"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.tasks.length()").value(expectedLength));
+        mockIssuer.verify(0, anyRequestedFor(anyUrl()));
     }
 
     /**

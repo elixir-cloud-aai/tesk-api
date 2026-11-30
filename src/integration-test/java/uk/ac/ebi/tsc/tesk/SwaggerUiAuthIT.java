@@ -28,7 +28,9 @@ import org.springframework.test.web.servlet.MockMvc;
 @TestPropertySource(
         locations = {"classpath:application.properties"},
         properties = {
-            "security.oauth2.resource.user-info-uri = http://localhost:8090",
+            TestIssuer.ISSUER_URL,
+            TestIssuer.AUDIENCES,
+            TestIssuer.DECISION_SERVICE,
             "spring.profiles.active=auth"
         })
 public class SwaggerUiAuthIT {

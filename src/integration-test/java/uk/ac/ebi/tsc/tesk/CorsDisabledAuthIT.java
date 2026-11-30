@@ -30,7 +30,9 @@ import org.springframework.test.web.servlet.MockMvc;
 @TestPropertySource(
         locations = {"classpath:application.properties"},
         properties = {
-            "security.oauth2.resource.user-info-uri = http://localhost:8090",
+            TestIssuer.ISSUER_URL,
+            TestIssuer.AUDIENCES,
+            TestIssuer.DECISION_SERVICE,
             "spring.profiles.active=auth"
         })
 public class CorsDisabledAuthIT {
@@ -38,9 +40,9 @@ public class CorsDisabledAuthIT {
     @Autowired private MockMvc mvc;
 
     @RegisterExtension
-    public WireMockExtension mockElixir =
+    public WireMockExtension mockIssuer =
             WireMockExtension.newInstance()
-                    .options(wireMockConfig().port(8090))
+                    .options(wireMockConfig().port(TestIssuer.PORT))
                     .failOnUnmatchedRequests(true)
                     .build();
 

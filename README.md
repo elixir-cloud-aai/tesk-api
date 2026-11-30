@@ -24,9 +24,9 @@ accepts TES tasks, runs each of them as Kubernetes jobs (a taskmaster, which
 runs the task's executors and the filers for its inputs and outputs), and
 reports their state and logs from those jobs and their pods; it needs no
 database. Access can be limited to users with tokens from an OpenID Connect
-provider and by group membership. It is a Spring Boot application, published
-as the image `elixircloud/tesk-api` and deployed with the Helm chart of
-[TESK][tesk].
+provider; each user gets, lists and cancels their own tasks only. It is a
+Spring Boot application, published as the image `elixircloud/tesk-api` and
+deployed with the Helm chart of [TESK][tesk].
 
 **Read the [documentation][docs]** (the "TESK API" section of the TESK
 documentation) for the API, the configuration, access control, deployment,
@@ -37,14 +37,16 @@ upgrades and development. Its sources are in [`docs/`](docs/).
 With [Docker](https://docs.docker.com/get-docker/) installed, and a
 Kubernetes cluster in your kubeconfig file (`KUBECONFIG`, or
 `~/.kube/config`; e.g., a local one with [kind](https://kind.sigs.k8s.io/)),
-start TESK API on your machine only (it runs without authentication by
-default, with the rights of your kubeconfig; with rootless Docker, use
+start TESK API on your machine only, without authentication (`noauth`;
+authentication is on by default), with the rights of your kubeconfig (with
+rootless Docker, use
 `--user 0:0` instead, see
 [Deployment](https://github.com/elixir-cloud-aai/tesk-api/blob/dev/docs/deployment.md#image)):
 
 ```bash
 docker run --rm --publish 127.0.0.1:8080:8080 --user "$(id -u):0" \
   --volume "${KUBECONFIG:-${HOME}/.kube/config}:/home/tesk/.kube/config:ro" \
+  --env SPRING_PROFILES_ACTIVE=noauth \
   elixircloud/tesk-api:latest
 ```
 
