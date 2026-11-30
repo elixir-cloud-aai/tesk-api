@@ -6,14 +6,17 @@ From 2.0.0, every deployment must change its settings: `auth` is the
 default profile, and TESK API doesn't start with the settings of the group
 model or of the service clients of 2.0.0. With `auth`, set the issuers and
 the audiences of your front ends' tokens, deploy a decision service that
-decides who may create tasks, and delete the tasks created before the
-upgrade, which belong to nobody now (every caller sees only its own tasks);
-without authentication, set the `noauth` profile explicitly. Clients that
+decides who may create tasks, and delete the tasks created with
+authentication before the upgrade, which belong to nobody now (every
+caller sees only its own tasks); without authentication, set the `noauth`
+profile explicitly (the tasks of `anonymousUser` stay). Clients that
 still read the API description at `/v2/api-docs` must move to
 `/v3/api-docs`, and deployments should check the new default resources of
 the taskmaster and the executors, and the new default images of the
 taskmaster and the filer, against their namespaces' quotas and
-`LimitRange`s. The new security contexts are off by default. Read all of
+`LimitRange`s. Executors that use more memory than their task's `ram_gb`
+are now stopped, also with `cpu_cores`. The new security contexts are off
+by default. Read all of
 the items below before you upgrade; from 1.2.0, also those of [To
 2.0.0](#to-200).
 
