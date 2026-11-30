@@ -98,6 +98,99 @@ tools). To see what the tests miss, open
 Cover new code with tests that check its behaviour, rather than excluding it;
 code that no test can reach is usually dead and can go.
 
+### Access matrix
+
+The integration tests in `src/integration-test/java/uk/ac/ebi/tsc/tesk/accessmatrix/`
+pin the target behaviour of the access control redesign: who may call which
+operation, with which answer. They are its acceptance tests, and they run
+against the current code as well, where some answers differ until the
+redesign's changes are in:
+
+- `src/integration-test/resources/access-matrix/matrix.txt` is the caller x
+  operation matrix of the design: one row per kind of caller (anonymous, users
+  with and without `EOC-Compute`, former members, service clients, invalid
+  tokens, exchanged tokens, failures of the decision service and of the user
+  info endpoint), one column per operation (service info, create, get in the
+  three views, list, cancel). `AccessMatrixIT` reads the table and runs one
+  test per row, caller variant (e.g. row 12's kinds of invalid tokens) and
+  operation; keep the table the same as the design's. Further tests cover the
+  variants the design names next to the table: the stamped owner and actor,
+  missing and foreign tasks alike, page tokens of other owners, service info
+  that needs a token (`AccessMatrixServiceInfoPrivateIT`), and the decision
+  service asked for all operations (`AccessMatrixAllOperationsIT`, also with
+  the list scopes, a widening policy and failing closed) or failing open
+  (`AccessMatrixFailOpenIT`), each with the decision service down, timing
+  out and answering garbage.
+- `src/integration-test/resources/access-matrix/pending.csv` lists the cells
+  that the current code doesn't meet yet: configuration, case, operation, the
+  change (slice) of the redesign that makes the cell pass, and the status the
+  code answers now. The test of a pending cell checks that the code still
+  answers that status and still misses the target (a strict expected
+  failure), and then ends as skipped, naming the slice. Once a change meets a
+  cell's target, its test fails until the change removes the line; if a
+  change alters the answer of a cell that stays pending, its test fails until
+  the change updates the status.
+- The tests run TESK with the `auth` profile against a mock OpenID Connect
+  provider (`MockIdp`: discovery, keys, tokens signed as the callers need
+  them, and a user info endpoint that answers like LS Login's), a mock
+  decision service (`MockPdp`: a stand-in for the owner-only reference policy
+  of [tes-authz](https://github.com/elixir-cloud-aai/tes-authz), with failure
+  modes, recording the requests) and a mock Kubernetes API (`MockCluster`:
+  running tasks of given owners). `Harness` holds the settings of the
+  redesign (`tesk.api.auth.*` and `tesk.api.authz.*`, whose `operations`
+  and `failure` the variants set). `Owners.of` is the owner ID that the
+  mock tasks carry: `<iss>|<sub>` (the subject alone before T3b).
+
+The changes (slices) of the redesign that `pending.csv` names, in their
+order; each is a pull request of its own, stacked on the previous one, and
+merged when it is ready:
+
+Slice | Change | Cells it makes pass
+--- | --- | ---
+T2 | Removes the group model: only owners get, list and cancel their tasks, foreign tasks are 404 like missing ones; create is denied for everyone until T4a | Rows 2, 4-7, 15 (get, list, cancel)
+T3b (done) | Authenticates with the token validator (#222): local checks of issuer, signature, audience, expiry and type, owners by issuer and subject, service info ignores the token | Rows 9-13, 17, 19 (all but create)
+T4a (done) | Asks the decision service (AuthZEN, tes-authz) on create, with the entitlements from the user info endpoint; 503 if either fails | Create of rows 3, 7, 8, 18 and 19, the stamped owner, the user info answers (row 14 waits for T6)
+T4b (done) | Lets the decision service decide further operations (`tesk.api.authz.operations`), with list scopes and failure behaviour per operation (`tesk.api.authz.failure.<operation>`) | `all-operations` (but create); the `fail-open` cells passed already with T2 and T4a, as their answers are the owner-only ones
+T6 | Accepts exchanged tokens (RFC 8693) of trusted actors and records the actor | Row 16, the recorded actor
+
+Until T6, tokens with an `act` claim are refused (`401`), so all cells of
+rows 14-16 stay pending until T6 (see `pending.csv`), whatever slice the
+table names for them. Failing open (`fail-open`) falls back to the owner-only decision,
+never to allowing everything, and create never fails open.
+
+Row 9 (unlisted service client) uses a client token whose audience TESK
+accepts, so that only the missing listing makes the difference. A real LS
+Login client token carries the client's own ID as its audience, which TESK
+accepts for listed clients only, so an unlisted LS Login client gets 401 on
+every operation (as in row 10; pinned by
+`unlistedClient_withItsOwnAudience_isRefused`). With `serviceInfoPublic: false`, rows 16 and 17 get
+on service info what they get on every other operation (403 and 401).
+
+To run only these tests (the coverage check needs all tests, so skip it):
+
+```bash
+./mvnw verify -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false \
+  -Dit.test='AccessMatrix*IT' -Djacoco.skip=true
+```
+
+The skipped tests are the pending cells; the reason of each names its slice
+and the target. A slice:
+
+1. removes the lines of the cells it makes pass from `pending.csv` (their
+   tests fail and name the line);
+2. updates `today` of the cells whose answer it changes but which stay
+   pending (their tests fail and name the new status), and adds the cells
+   it breaks on purpose (e.g. T2 denies create until T4a), with the slice
+   that fixes them;
+3. removes the settings it deletes from `Harness` (T3b also switched
+   `Owners.of` to `Owners.target`).
+
+The case of a line is the caller's ID in `Callers` (the row's number and, for
+rows with variants, a letter, e.g. `12a`), with `/none` or `/foreign` for
+rows whose task column has both (row 2), or the name of a variant test (e.g.
+`stamp-owner`). A new row of the table needs callers in `Callers`, or the
+tests don't start.
+
 ## Formatting and linting
 
 The Java code is formatted with
@@ -126,6 +219,88 @@ run once:
 ```bash
 git config blame.ignoreRevsFile .git-blame-ignore-revs
 ```
+
+## Token validation
+
+The package `uk.ac.ebi.tsc.tesk.config.security.token` holds the token
+validation (see [Token validation](access-control.md#token-validation) for
+what it checks, and [Settings](access-control.md#settings) for its settings).
+With the `auth` profile, `ResourceServerConfiguration` creates the validator
+and plugs it into the resource server of Spring Security as an
+`OpaqueTokenIntrospector` (`TokenValidatorIntrospector`): a refused token
+gives `401` with `invalid_token`, unavailable keys give `503`
+(`TokenCheckUnavailableException`, answered by
+`CustomAuthenticationEntryPoint`), and an accepted token gives an
+`AuthenticatedUser` whose user name is the owner ID. A `BearerTokenResolver`
+ignores the `Authorization` header on the public paths, so that tokens there
+are never checked.
+
+- `TokenValidator` is the one interface for token validation: it takes the
+  bearer token and returns the caller (`TokenPrincipal`), or throws an
+  `InvalidTokenException` whose message is the reason (never the token; its
+  caller is to answer `401`), or an `IssuerUnavailableException` if the token
+  can't be checked now because the issuer's keys can't be fetched, at first or
+  after the cached ones expired (its caller is to answer `503`, so that clients
+  retry instead of treating it as a bad credential).
+  `TokenValidators.create` selects the implementation by
+  `tesk.api.auth.token-validator`. Only `jwt` exists; another kind (e.g.
+  introspection of opaque tokens, RFC 7662) is a new implementation and a new
+  value there, without changes to the callers.
+- `JwtAccessTokenValidator` accepts JWT access tokens (RFC 9068) only: a
+  single signed JWT whose `iss` is exactly one of the configured issuers,
+  signed with one of the configured asymmetric algorithms (default `RS256`,
+  `ES256`; `none` and HMAC can't be configured) by a key of that issuer (from
+  its OpenID Connect discovery, or a configured JWKS URI; `IssuerVerifier`
+  caches them, fetches them again at most once per interval, and lets requests
+  that arrive during the first fetch wait for it, at most 15 seconds), with
+  `typ`
+  `at+jwt`, `exp`, `iat` and `sub` required, `nbf`, and a clock skew. Tokens
+  with an `act` claim (delegation, RFC 8693) are refused for now.
+- The caller is identified by issuer and subject together
+  (`TokenPrincipal.owner()`: `<iss>|<sub>`). A token is a listed service
+  client's if both the client claim (default `client_id`) and `sub` are the
+  ID of a client in `service-clients`; it is then accepted if `aud` is or
+  contains that client's ID (unless the client has `allow-any-audience`,
+  below). Any other token is a user's: `aud` must be or
+  contain one of the issuer's `audiences` (the client IDs of the front ends),
+  and a `sub` that equals a listed client's ID is refused.
+- `allow-any-audience` (per service client, default `false`) accepts that
+  client's own tokens whatever their `aud`, or without one, like
+  `allowAnyAudience` of the former service-client settings. It is opt-in and
+  meant for testing, and for setting up a federation while the clients'
+  audiences at the identity provider are still being sorted out. Its risk:
+  every token that the issuer issues to that client is accepted, also tokens
+  it got for other services, so a token that leaks from another service, or
+  that another service replays, works at TESK API too. It applies to that
+  client's own tokens only (not to users' tokens obtained through it, and not
+  to other listed clients), and `JwtAccessTokenValidator` names each such
+  client in a warning at startup.
+
+The settings, as properties (environment variables in upper case, with
+underscores for dots and list indices and without the dashes, e.g.
+`TESK_API_AUTH_ISSUERS_0_URL` and
+`TESK_API_AUTH_ISSUERS_0_SERVICECLIENTS_0_CLIENTID`):
+
+```properties
+tesk.api.auth.token-validator=jwt
+tesk.api.auth.issuers[0].url=https://login.aai.lifescience-ri.eu/oidc/
+tesk.api.auth.issuers[0].audiences=<front-end client ID>,<another one>
+tesk.api.auth.issuers[0].service-clients[0].client-id=<service client ID>
+# optional, with their defaults
+tesk.api.auth.issuers[0].jwks-uri=
+tesk.api.auth.issuers[0].client-claim=client_id
+tesk.api.auth.issuers[0].service-clients[0].allow-any-audience=false
+tesk.api.auth.algorithms=RS256,ES256
+tesk.api.auth.require-access-token-type=true
+tesk.api.auth.clock-skew-seconds=60
+tesk.api.auth.max-token-age-seconds=86400
+tesk.api.auth.timeout-seconds=10    # 1 to 60
+```
+
+Invalid settings (e.g. no issuer, an issuer with neither audiences nor service
+clients, a plain `http` URL other than to the local host, a symmetric
+algorithm, a timeout outside 1 to 60 seconds) make `JwtAccessTokenValidator` throw an `IllegalStateException`,
+so that TESK API will refuse to start with them.
 
 ## Building the image and the docs
 
@@ -279,9 +454,7 @@ Spotless, Checkstyle (`checkstyle.xml`) and JaCoCo in `pom.xml` alike (see
 Validation](https://beanvalidation.org/) annotations beyond those derived from
 the specification (e.g. `@Digits` and `@DecimalMin` on the resources of
 `TesResources`); restore them by hand in the generated code, and reconcile
-any other manual changes, e.g. the internal field `userIdFromLegacyLabel` of
-`TesTaskLog` (not serialized), which the access check of a task needs, and
-the check `isUrlOrContentGiven` of `TesInput` (a generator that adds
+any other manual changes, e.g. the check `isUrlOrContentGiven` of `TesInput` (a generator that adds
 `@ScriptAssert(lang = "javascript")` instead brings back a check that fails
 on Java 15 and later, which have no JavaScript engine). Until
 the experimental private image credential workaround remains supported, also

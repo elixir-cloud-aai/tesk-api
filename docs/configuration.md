@@ -14,7 +14,7 @@ common ones from its values.
 
 Environment variable | Meaning
 --- | ---
-`SPRING_PROFILES_ACTIVE` | `noauth` (default): no authentication or authorisation. `auth`: both on; see [Access control](access-control.md).
+`SPRING_PROFILES_ACTIVE` | `auth` (default since 2.1.0): authentication and authorisation on; TESK API doesn't start without an issuer (`TESK_API_AUTH_ISSUERS_0_URL`); see [Access control](access-control.md). `noauth`: neither, every caller is `anonymousUser`; only by explicit choice, for installations that nobody else can reach (logged as a warning at startup). Before 2.1.0, `noauth` was the default.
 `TESK_API_K8S_NAMESPACE` | Kubernetes namespace of all the jobs that TESK API creates. Default: `default`.
 `TESK_API_TASKMASTER_IMAGE_NAME` | Image of the taskmaster. Default: `docker.io/elixircloud/tesk-core-taskmaster`.
 `TESK_API_TASKMASTER_IMAGE_VERSION` | Tag of the taskmaster image. Default: `0.13.0` (before 2.1.0: `0.11.0`).
@@ -33,12 +33,28 @@ Environment variable | Meaning
 `TESK_API_TASKMASTER_EXECUTOR_SECURITY_CONTEXT` | Security context of the executors' containers, as a JSON object with the fields of Kubernetes' `SecurityContext`. Default: none, and an empty value or `{}` sets none. Since 2.1.0.
 `TESK_API_TASKMASTER_EXECUTOR_DEFAULT_CPU` | CPU request and limit of the executors of tasks that set no `resources.cpu_cores`, as a Kubernetes quantity (e.g. `1`, `0.5` or `500m`). Default: `1`; an empty value sets none, as before 2.1.0. Since 2.1.0.
 `TESK_API_SERVICE_INFO_LOCATION` | The YAML file of [service info](#service-info). Default: the built-in `classpath:service-info.yaml`.
-`TESK_API_SERVICE_INFO_PUBLIC` | With the `auth` profile: `true` (default) lets `GET` and `HEAD /service-info` answer without a token; `false` makes them need a valid token (no group membership). No effect with `noauth`, where all endpoints are open. Since 1.2.0.
-`SECURITY_OAUTH2_RESOURCE_USER_INFO_URI` | User info endpoint of the OpenID Connect provider, which validates tokens; see [Access control](access-control.md#token-validation). Required with the `auth` profile: TESK API doesn't start unless it is an absolute `http` or `https` URL. The name comes from Spring Security OAuth, which TESK API no longer uses; it is the only one of its `SECURITY_OAUTH2_*` settings that TESK API reads. Default: ELIXIR AAI.
-`TESK_API_AUTHORISATION_*` | Authorisation by group membership: `TESK_API_AUTHORISATION_GROUPS_CLAIM` (default `eduperson_entitlement`), `…_GROUP_PREFIX`, `…_GROUP_SUFFIX`, `…_DELIMITER`, `…_PARENT_GROUP`, `…_ENV_SUBGROUP`, `…_BASE_GROUP` and `…_ADMIN_SUBGROUP`; see [Access control](access-control.md#configuration) for their meanings and defaults.
-`TESK_API_AUTHORISATION_LEGACY_USER_LABELS` | `true`: tasks created by earlier versions, which have only the old creator label, belong to their creators again; `false` (default): only team admins and super admins see them. See [Access control](access-control.md#task-creators). In the Helm chart of TESK: `auth.legacyUserLabels` (from chart 0.3.0).
-`TESK_API_AUTHORISATION_CLAIM_*` | Authorisation without groups, by a claim of the user info; off by default. Turning it on lets everyone with one of the configured values run tasks; see [Access control](access-control.md#authorisation-without-groups) for the settings and their security implications.
-`TESK_API_AUTHORISATION_SERVICE_CLIENTS_*` | Access tokens of allow-listed service clients (OAuth 2.0 client credentials grant, e.g. of a gateway), checked locally against the issuer's keys instead of at the user info endpoint; off by default. Every holder of a listed client's credentials can run tasks; see [Access control](access-control.md#tokens-of-services) for the settings and their trust implications. Since 2.0.0.
+`TESK_API_SERVICE_INFO_PUBLIC` | With the `auth` profile: `true` (default) lets `GET` and `HEAD /service-info` answer without a token; `false` makes them need a valid token (any valid token). No effect with `noauth`, where all endpoints are open. Since 1.2.0.
+`SECURITY_OAUTH2_RESOURCE_USER_INFO_URI` | Ignored since 2.1.0: TESK API checks tokens itself, against the keys of the issuers (`TESK_API_AUTH_*` below), and asks a user info endpoint only for claims for the decision service (`TESK_API_AUTH_ISSUERS_<i>_USERINFOURI`). Up to 2.0.0, the user info endpoint that validated user tokens. Remove it from your deployment.
+`TESK_API_AUTHORISATION_*` | Removed (any key under `tesk.api.authorisation`): the settings of the group model (`…_GROUPS_CLAIM`, `…_GROUP_PREFIX`, `…_GROUP_SUFFIX`, `…_DELIMITER`, `…_PARENT_GROUP`, `…_ENV_SUBGROUP`, `…_BASE_GROUP`, `…_ADMIN_SUBGROUP`, `…_CLAIM_*`, `…_LEGACY_USER_LABELS`, `…_TASK_VISIBILITY`), and those of the service clients (`…_SERVICE_CLIENTS_*`, replaced by the service clients of each issuer, `TESK_API_AUTH_ISSUERS_<i>_SERVICECLIENTS_*`). With one of them set, in any profile, TESK API doesn't start, and names it with what replaces it, if anything. Every caller gets, lists and cancels its own tasks only; see [Access control](access-control.md#authorisation) and [Upgrading](upgrading.md#to-210). Since 2.1.0.
+`TESK_API_AUTH_ISSUERS_<i>_URL` | With the `auth` profile: an issuer whose access tokens TESK API accepts, exactly as in their `iss` (`https://`; `http://` only to the local host); at least one is required. Issuers are numbered from `0`. Since 2.1.0. See [Settings](access-control.md#settings).
+`TESK_API_AUTH_ISSUERS_<i>_AUDIENCES` | Client IDs of the front ends through which users get tokens for TESK, comma-separated (or one per `…_AUDIENCES_<k>`): a user's token needs one of them in its `aud`. Required unless the issuer lists only service clients. Since 2.1.0.
+`TESK_API_AUTH_ISSUERS_<i>_SERVICECLIENTS_<j>_CLIENTID` | A service client of the issuer whose own tokens (client credentials grant) are accepted, with its own client ID as audience; see [Tokens of services](access-control.md#tokens-of-services). Every holder of a listed client's credentials acts as that client. Default: none. Since 2.1.0; replaces `TESK_API_AUTHORISATION_SERVICE_CLIENTS_*`.
+`TESK_API_AUTH_ISSUERS_<i>_SERVICECLIENTS_<j>_ALLOWANYAUDIENCE` | `true`: that client's own tokens are accepted whatever their `aud`; for testing or while setting up a federation only (see [Trust implications](access-control.md#trust-implications)). Default: `false`. Since 2.1.0.
+`TESK_API_AUTH_ISSUERS_<i>_JWKSURI` | JWKS URI of the issuer, if its keys shouldn't come from its OpenID Connect discovery document. Default: from discovery. Since 2.1.0.
+`TESK_API_AUTH_ISSUERS_<i>_CLIENTCLAIM` | Claim that names a token's client (some providers use `azp`). Default: `client_id`. Since 2.1.0.
+`TESK_API_AUTH_ISSUERS_<i>_USERINFOURI` | User info endpoint of the issuer, where TESK API looks up claims for the decision service (`TESK_API_AUTHZ_DECISIONSERVICE_CLAIMS`) that aren't in the token; `https://` only (plain `http://` only to the local host). Default: from discovery. Since 2.1.0.
+`TESK_API_AUTH_TOKEN_VALIDATOR` | How tokens are checked: only `jwt` (JWT access tokens, RFC 9068). Default: `jwt`. Since 2.1.0.
+`TESK_API_AUTH_ALGORITHMS` | Allowed signature algorithms, comma-separated, asymmetric ones only. Default: `RS256,ES256`. Since 2.1.0.
+`TESK_API_AUTH_REQUIRE_ACCESS_TOKEN_TYPE` | `true`: a token's header `typ` must be `at+jwt`; `false` only for providers that don't set it. Default: `true`. Since 2.1.0.
+`TESK_API_AUTH_CLOCK_SKEW_SECONDS` | Leeway for `exp`, `nbf` and `iat`, in seconds. Default: `60`. Since 2.1.0.
+`TESK_API_AUTH_MAX_TOKEN_AGE_SECONDS` | Maximum age of a token since its `iat`, in seconds. Default: `86400`. Since 2.1.0.
+`TESK_API_AUTH_TIMEOUT_SECONDS` | Timeouts of the requests to the issuers, from 1 to 60 seconds: connect and read timeouts for discovery and keys, and the time of each user info request (discovery, lookup) as a whole. Default: `10`. Since 2.1.0.
+`TESK_API_AUTHZ_DECISIONSERVICE_URL` | With the `auth` profile, the AuthZEN Access Evaluation endpoint (e.g. [tes-authz](https://github.com/elixir-cloud-aai/tes-authz)) that decides who may create tasks; see [Decision service](access-control.md#decision-service). `https://` only (plain `http://` only to the local host). Required with the `auth` profile; not allowed with `noauth`. Since 2.1.0.
+`TESK_API_AUTHZ_DECISIONSERVICE_TIMEOUT` | Timeout of a request to the decision service, from 1 to 60 seconds; without a decision in time, creating a task gives `503` (and so do switched-on operations that fail closed). Default: `2`. Since 2.1.0.
+`TESK_API_AUTHZ_DECISIONSERVICE_CLAIMS` | Claims of the caller that the decision service gets, comma-separated (or one per `…_CLAIMS_<k>`), from the token or else from the user info endpoint (e.g. `eduperson_entitlement` for LS Login). Default: none. Since 2.1.0.
+`TESK_API_AUTHZ_DECISIONSERVICE_CREDENTIALFILE` | File with a bearer credential for the decision service (one line of printable ASCII without spaces, read for every request). Default: none. Since 2.1.0.
+`TESK_API_AUTHZ_OPERATIONS` | With the `auth` profile, the operations that the decision service decides: `create` (always) and any of `get`, `list`, `cancel`, comma-separated (or one per `…_OPERATIONS_<k>`); see [Further operations](access-control.md#further-operations). Without `create`, with an unknown operation or one named twice, TESK API doesn't start. Default: `create`. Since 2.1.0.
+`TESK_API_AUTHZ_FAILURE_<OPERATION>` | What a failed decision of the operation (`CREATE`, `GET`, `LIST`, `CANCEL`) does: `closed`, `503`; or `open`, TESK API's own owner-only rule, for `GET`, `LIST` and `CANCEL` only (`TESK_API_AUTHZ_FAILURE_CREATE=open`, another value or another operation stops the app at startup). Default: `closed`. Since 2.1.0.
 `TESK_API_SWAGGER_UI_ENABLED` | `true`: serves the [Swagger UI](api.md#swagger-ui) at `/swagger-ui/index.html` (the root path `/` redirects there) with its static resources and its configuration (`/v3/api-docs/swagger-config`). `false` (default): serves none of them. The API description (`/v3/api-docs`) is served either way. Other values stop the app at startup. Turning it on serves the Swagger UI and its static resources publicly, also with the `auth` profile: turn it on only where it is needed. Since 1.2.0; before, the Swagger UI was always on.
 `TESK_API_SWAGGER_OAUTH_*` | The OpenID Connect client of the Swagger UI, with the `auth` profile: `TESK_API_SWAGGER_OAUTH_CLIENT_ID`, `…_IMPLICIT` (default `true`: the implicit grant; `false`: the authorisation code grant without a client secret), `…_AUTHORIZATION_ENDPOINT`, `…_TOKEN_ENDPOINT` and `…_SCOPES`; see [Access control](access-control.md#built-in-client) for their meanings and defaults, and what the authorisation code grant needs.
 `TESK_API_SWAGGER_OAUTH_CLIENT_SECRET` | Deprecated since 1.2.0 and ignored: the Swagger UI is a public client and gets no client secret. TESK API logs a warning at startup if it is set. Remove it from your deployment; if a client secret was configured while the Swagger UI was on (always the case before 1.2.0, with the `auth` profile), rotate that secret at your identity provider (see [Upgrading](upgrading.md#to-120)).
@@ -136,6 +152,47 @@ keeps the default.
 A quota on `limits.memory` also needs memory limits: executors get one only
 from `resources.ram_gb`, so give the namespace a `LimitRange` with a default
 memory limit for executors of tasks without it.
+
+### Limit ranges
+
+A `LimitRange` of the namespace gives containers without a limit (or
+request) for a resource its default limit (`default`) and default request
+(`defaultRequest`), and refuses pods whose containers are outside its
+`min` and `max`. Kubernetes checks this when the job creates the pod, not
+when the job is created: a refused pod leaves the job without pods
+(`FailedCreate` events on the job, e.g. `must be less than or equal to
+memory limit of 1Gi`).
+
+Kubernetes adds the default limit to every container without a limit for
+that resource, also to one with a request, and refuses the pod if the
+default is below the request. So, by default, TESK gives each container a
+limit for every resource that it requests:
+
+Container | CPU | Memory
+--- | --- | ---
+Taskmaster | From `TESK_API_TASKMASTER_RESOURCES` (request 100m, limit 500m) | From `TESK_API_TASKMASTER_RESOURCES` (request 128Mi, limit 256Mi)
+Executors | `resources.cpu_cores` as request and limit, else `TESK_API_TASKMASTER_EXECUTOR_DEFAULT_CPU` (1) | `resources.ram_gb` as request and limit, else none (the `LimitRange`'s defaults apply)
+Filers | From the taskmaster's `FILER_RESOURCES` (request 100m, limit 1) | From the taskmaster's `FILER_RESOURCES` (request 128Mi, limit 512Mi)
+
+The values in parentheses are the defaults; the filers have them since
+taskmaster 0.13.0 (before: none, and the `LimitRange`'s defaults applied).
+If you set `TESK_API_TASKMASTER_RESOURCES` or `FILER_RESOURCES` with a
+request but without a limit for a resource, the namespace's default limit
+applies to it, and must not be below the request.
+
+Before 2.1.0, executors of tasks with both `cpu_cores` and `ram_gb` got a
+memory request but no memory limit. In a namespace whose default memory
+limit is below the task's `ram_gb` (e.g. 1Gi on CSC Rahti, and a task
+asking for 2 GB), their pods were refused, and the task stayed `RUNNING`
+(see [Upgrading](upgrading.md#to-210)). Taskmaster 0.13.0 also fills in an
+executor's missing limits from its requests, per resource, so that it
+fixes this for older TESK API versions too.
+
+Tasks still fail where they ask for more than the `LimitRange` allows:
+`ram_gb` or `cpu_cores` above its `max`, or `cpu_cores` below its `min`
+(TESK API raises `ram_gb` to the highest memory `min` of the namespace's
+`LimitRange`s, if it may list them; see [Deployment](deployment.md)). Set
+the taskmaster's and the filers' resources within the `LimitRange` too.
 
 ## Tool images from a tool registry
 

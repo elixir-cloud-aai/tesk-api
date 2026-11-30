@@ -1,121 +1,111 @@
 package uk.ac.ebi.tsc.tesk.config.security;
 
-import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static uk.ac.ebi.tsc.tesk.k8s.constant.Constants.ANN_USERID_KEY;
+import static uk.ac.ebi.tsc.tesk.k8s.constant.Constants.LABEL_USERHASH_KEY;
 
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.List;
-import java.util.function.UnaryOperator;
+import io.kubernetes.client.openapi.models.V1ObjectMeta;
 import org.junit.jupiter.api.Test;
+import uk.ac.ebi.tsc.tesk.k8s.convert.CreatorLabels;
 
-/** The account, group and equality rules of {@link User} */
+/**
+ * {@link User} without the group model (issue #225): a caller is its ID, and owns exactly the tasks
+ * stamped with that ID
+ */
 public class UserTest {
 
-    private static User.UserBuilder full() {
-        return full("user-1");
+    private static final String HASH_123 = "a665a45920422f9d417e4867efdc4fb8";
+
+    private static V1ObjectMeta createdBy(String userId) {
+        V1ObjectMeta metadata = new V1ObjectMeta();
+        CreatorLabels.put(metadata, userId);
+        return metadata;
     }
 
-    /** A user with all data */
-    private static User.UserBuilder full(String userId) {
-        return User.builder(userId)
-                .preferredUsername("preferred")
-                .name("Name")
-                .givenName("Given")
-                .familyName("Family")
-                .email("user@example.org")
-                .allGroups(Collections.singleton("elixir:GA4GH:GA4GH-CAP:EBI:TEST"))
-                .teskMemberedGroups(Collections.singleton("TEST"))
-                .teskManagedGroups(Collections.singleton("MANAGED"));
-    }
-
-    /** Users authenticate with tokens: no password, and the account is always usable */
     @Test
-    public void account_hasNoPasswordAndIsAlwaysUsable() {
-        User user = User.builder("user-1").build();
-        assertThat(user.getPassword()).isNull();
-        assertThat(user.isAccountNonExpired()).isTrue();
-        assertThat(user.isAccountNonLocked()).isTrue();
-        assertThat(user.isCredentialsNonExpired()).isTrue();
-        assertThat(user.isEnabled()).isTrue();
+    public void account_hasNoPasswordNoAuthoritiesAndIsAlwaysUsable() {
+        User user = User.builder("123").build();
+        assertNull(user.getPassword());
+        assertTrue(user.getAuthorities().isEmpty());
+        assertTrue(user.isAccountNonExpired());
+        assertTrue(user.isAccountNonLocked());
+        assertTrue(user.isCredentialsNonExpired());
+        assertTrue(user.isEnabled());
+        assertFalse(user.isServiceClient());
     }
 
-    /** A user without groups is neither member nor manager, and has no group for new tasks */
     @Test
-    public void withoutGroups() {
-        User user = User.builder("user-1").build();
-        assertThat(user.isMember()).isFalse();
-        assertThat(user.isManager()).isFalse();
-        assertThat(user.isGroupMember("TEST")).isFalse();
-        assertThat(user.isGroupManager("TEST")).isFalse();
-        assertThat(user.getAnyGroup()).isNull();
-        assertThat(user.getAuthorities()).isEmpty();
+    public void usernameAndName_areTheFullId() {
+        User user = User.builder("a@b|c").build();
+        assertEquals("a@b|c", user.getUsername());
+        assertEquals("a@b|c", user.getName());
     }
 
-    /** A member's group is the group of the tasks it creates without one */
+    /** Every caller lists by the hash label of its own ID, whatever kind of caller it is */
     @Test
-    public void member_anyGroupIsTheirGroup() {
-        User user =
-                User.builder("user-1").teskMemberedGroups(Collections.singleton("TEST")).build();
-        assertThat(user.isMember()).isTrue();
-        assertThat(user.isGroupMember("TEST")).isTrue();
-        assertThat(user.isGroupMember("OTHER")).isFalse();
-        assertThat(user.getAnyGroup()).isEqualTo("TEST");
+    public void labelSelector_isTheHashOfTheId() {
+        assertEquals(
+                "creator-user-hash=" + HASH_123, User.builder("123").build().getLabelSelector());
+        assertEquals(
+                "creator-user-hash=" + HASH_123,
+                User.builder("123").serviceClient(true).build().getLabelSelector());
     }
 
-    /** A manager of groups only, without membership, lists the tasks of the managed groups */
     @Test
-    public void managerOnly_labelSelectorNamesManagedGroups() {
-        User user =
-                User.builder("user-1").teskManagedGroups(Collections.singleton("MANAGED")).build();
-        assertThat(user.getLabelSelector()).isEqualTo("creator-group-name in (MANAGED)");
+    public void isCreatorOf_exactIdOnly() {
+        assertTrue(User.builder("a@b").build().isCreatorOf(createdBy("a@b")));
+        assertFalse(User.builder("a_b").build().isCreatorOf(createdBy("a@b")));
+        assertFalse(User.builder("a@b").build().isCreatorOf(createdBy("a_b")));
+        assertFalse(User.builder("a@b").build().isCreatorOf(createdBy("a@b ")));
     }
 
-    /** The log of the user lists the user's data, but no credentials (there are none) */
     @Test
-    public void toString_listsTheUser() {
-        assertThat(full().teskAdmin(true).build().toString())
-                .isEqualTo(
-                        "User{userId='user-1', preferredUsername='preferred', name='Name',"
-                                + " givenName='Given', familyName='Family',"
-                                + " email='user@example.org',"
-                                + " allGroups=(elixir:GA4GH:GA4GH-CAP:EBI:TEST),"
-                                + " memberedGroups=(TEST), managedGroups=(MANAGED), iasAdmin=true,"
-                                + " claimAuthorised=false, serviceClient=false,"
-                                + " legacyUserLabels=false}");
+    public void isCreatorOf_annotationMustMatchHash() {
+        V1ObjectMeta metadata =
+                new V1ObjectMeta()
+                        .putLabelsItem(LABEL_USERHASH_KEY, CreatorLabels.hash("a@b"))
+                        .putAnnotationsItem(ANN_USERID_KEY, "a_b");
+        assertFalse(User.builder("a_b").build().isCreatorOf(metadata));
+        assertFalse(User.builder("a@b").build().isCreatorOf(metadata));
     }
 
-    /** Users with the same data are equal, and have the same hash code */
+    /**
+     * Objects without the hash label and the annotation (e.g. of tasks created before them, with
+     * the old label only) have no creator: nobody owns them
+     */
     @Test
-    public void equals_sameData() {
-        User user = full().build();
-        assertThat(user).isEqualTo(user);
-        assertThat(user).isEqualTo(full().build());
-        assertThat(user.hashCode()).isEqualTo(full().build().hashCode());
-        assertThat(user).isNotEqualTo(null);
-        assertThat(user).isNotEqualTo("user-1");
+    public void isCreatorOf_objectsWithoutCreatorAreNobodys() {
+        User user = User.builder("a_b").build();
+        assertFalse(user.isCreatorOf(null));
+        assertFalse(user.isCreatorOf(new V1ObjectMeta()));
+        assertFalse(user.isCreatorOf(new V1ObjectMeta().putLabelsItem("creator-user-id", "a_b")));
+        assertFalse(
+                user.isCreatorOf(
+                        new V1ObjectMeta()
+                                .putLabelsItem(LABEL_USERHASH_KEY, CreatorLabels.hash("a_b"))));
+        assertFalse(user.isCreatorOf(new V1ObjectMeta().putAnnotationsItem(ANN_USERID_KEY, "a_b")));
     }
 
-    /** Users that differ in any one property aren't equal */
     @Test
-    public void equals_anyDifferentProperty() {
-        List<UnaryOperator<User.UserBuilder>> changes =
-                Arrays.asList(
-                        b -> b.teskAdmin(true),
-                        b -> b.claimAuthorised(true),
-                        b -> b.serviceClient(true),
-                        b -> b.legacyUserLabels(true),
-                        b -> full("user-2"),
-                        b -> b.preferredUsername("other"),
-                        b -> b.name("Other"),
-                        b -> b.givenName("Other"),
-                        b -> b.familyName("Other"),
-                        b -> b.email("other@example.org"),
-                        b -> b.allGroups(Collections.emptySet()),
-                        b -> b.teskMemberedGroups(Collections.emptySet()),
-                        b -> b.teskManagedGroups(Collections.emptySet()));
-        User user = full().build();
-        for (UnaryOperator<User.UserBuilder> change : changes) {
-            assertThat(change.apply(full()).build()).isNotEqualTo(user);
-        }
+    public void toString_namesIdAndKind() {
+        assertEquals(
+                "User{userId='c', serviceClient=true}",
+                User.builder("c").serviceClient(true).build().toString());
+    }
+
+    @Test
+    public void equals_sameIdAndKind() {
+        assertEquals(User.builder("a").build(), User.builder("a").build());
+        assertEquals(User.builder("a").build().hashCode(), User.builder("a").build().hashCode());
+        assertNotEquals(User.builder("a").build(), User.builder("b").build());
+        assertNotEquals(User.builder("a").build(), User.builder("a").serviceClient(true).build());
+        assertNotEquals(User.builder("a").build(), null);
+        assertNotEquals(User.builder("a").build(), "a");
+        User user = User.builder("a").build();
+        assertEquals(user, user);
     }
 }
