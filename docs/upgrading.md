@@ -214,14 +214,17 @@
     - The filers request CPU 100m and memory 128Mi and are limited to CPU
       1 and memory 512Mi by default (before: none, or a `LimitRange`'s
       defaults). In namespaces with a `LimitRange` whose minimum is above
-      these requests or whose maximum is below these limits, or for
-      transfers that need more, set the taskmaster's `FILER_RESOURCES`
+      these requests, whose maximum is below these limits, or whose
+      maximum ratio of limit to request is below theirs (10 for CPU, 4 for
+      memory), or for transfers that need more CPU, set the taskmaster's `FILER_RESOURCES`
       (`TESK_API_TASKMASTER_ENVIRONMENT_FILER_RESOURCES`, `{}` for none;
       see [CPU quotas](configuration.md#cpu-quotas)).
     - From 1.2.0, upgrade in the order of [To 2.0.0](#to-200) ("Upgrade
       order for filer labels"): while replicas of TESK API 1.2.0 still
-      serve requests, keep `TESK_API_TASKMASTER_IMAGE_VERSION` at your
-      current version, or use the `Recreate` strategy. From 2.0.0, nothing
+      serve requests, keep both `TESK_API_TASKMASTER_IMAGE_VERSION` and
+      `TESK_API_TASKMASTER_FILER_IMAGE_VERSION` at your current version
+      (the taskmaster passes its settings on to the filer, so upgrade both
+      images together), or use the `Recreate` strategy. From 2.0.0, nothing
       to do.
 
 ## To 2.0.0

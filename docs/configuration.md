@@ -137,17 +137,20 @@ taskmaster: since taskmaster 0.13.0 (the default since 2.1.0), they request
 CPU 100m and memory 128Mi and are limited to CPU 1 and memory 512Mi by
 default. The taskmaster's `FILER_RESOURCES` replaces these (taskmaster
 0.12.0 or later; 0.11.0 ignores it, and 0.12.0 sets none without it), e.g.
-for larger transfers:
+for a namespace with a CPU maximum of 500m or a maximum ratio of limit to
+request of 2:
 
 ```yaml
 env:
   - name: TESK_API_TASKMASTER_ENVIRONMENT_FILER_RESOURCES
-    value: '{"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"cpu": "2", "memory": "1Gi"}}'
+    value: '{"requests": {"cpu": "250m", "memory": "256Mi"}, "limits": {"cpu": "500m", "memory": "512Mi"}}'
 ```
 
-To turn a default off, set the variable to an empty value (`value: ""`;
-for `TESK_API_TASKMASTER_RESOURCES` also `value: '{}'`): an unset variable
-keeps the default.
+To turn a default of TESK API off, set the variable to an empty value
+(`value: ""`; for `TESK_API_TASKMASTER_RESOURCES` also `value: '{}'`): an
+unset variable keeps the default. The filers' defaults are the
+taskmaster's: `FILER_RESOURCES` set to `{}` turns them off, while an empty
+or unset value keeps them.
 
 A quota on `limits.memory` also needs memory limits: executors get one only
 from `resources.ram_gb`, so give the namespace a `LimitRange` with a default
