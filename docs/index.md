@@ -118,9 +118,10 @@ applies gives the state:
    otherwise it's `SYSTEM_ERROR`. The number of executors comes from the task stored with the taskmaster's
    job; without it, the executor jobs that exist count as all executors.
 5. A pod of the taskmaster's job is pending: `QUEUED`.
-6. The taskmaster's job is active: `INITIALIZING` until the first executor's
-   job exists, `QUEUED` while a pod of the last executor's job is pending,
-   otherwise `RUNNING`.
+6. The taskmaster's job is active, or has pods that ended but that
+   Kubernetes hasn't counted yet (see below): `INITIALIZING` until the first
+   executor's job exists, `QUEUED` while a pod of the last executor's job is
+   pending, otherwise `RUNNING`.
 7. The taskmaster's job isn't active, has no pods, Kubernetes counts none
    as failed, and the task has no other jobs: `QUEUED`. This is the case right after the task was
    created, until Kubernetes' job controller has created the job's pod; on a
@@ -136,7 +137,16 @@ A job failed if Kubernetes set its condition `Failed`, or `FailureTarget`,
 which Kubernetes 1.31 and later set first. Without these conditions, an
 executor's or the outputs filer's job with failed pods and none that
 succeeded counts as failed once the taskmaster's job has ended (until then,
-the job may still retry). A job completed if one of its pods succeeded. The
+the job may still retry). A job completed if one of its pods succeeded, or
+if Kubernetes set its condition `Complete`, or `SuccessCriteriaMet`, which
+Kubernetes 1.31 and later set first. For a moment after a pod ends, its job
+counts it neither as active nor as succeeded or failed, but lists it in
+`status.uncountedTerminatedPods`: such pods count as succeeded or failed as
+listed there, so that a task whose taskmaster's job is just finishing never
+gets the final state `SYSTEM_ERROR` (rule 8) in that moment. Once
+Kubernetes has counted a failed pod of the taskmaster's job, a job that
+waits to retry it is still `SYSTEM_ERROR` until its next pod is pending
+(rule 8). The
 taskmaster keeps the jobs that failed, so that their state and logs stay
 available, and it always ends with exit code 0; the state doesn't depend on
 it.
