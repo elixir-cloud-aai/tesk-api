@@ -111,6 +111,18 @@ jobs:
               exit 1
             fi
           done
+      # `PUBGRADE_URL` is an organization variable: the release's `notify` job
+      # must also wait for the repository variable `PUBGRADE_REPOSITORY_ID`, or
+      # releases of unregistered repositories (and forks) wait for an approval
+      # that serves nothing (see "Versioning and releases" in
+      # `docs/development.md`)
+      - name: Check Pubgrade condition
+        run: |
+          expected="vars.PUBGRADE_URL != '' && vars.PUBGRADE_REPOSITORY_ID != ''"
+          if [[ "$(yq '.jobs.notify.if' .github/workflows/release.yml)" != "${expected}" ]]; then
+            echo "::error::The if: of the release job 'notify' must be: ${expected}"
+            exit 1
+          fi
 
   # Unit tests (Surefire) and integration tests (Failsafe, with the Kubernetes
   # API and the OIDC provider mocked), on the Java version of `pom.xml` and the
