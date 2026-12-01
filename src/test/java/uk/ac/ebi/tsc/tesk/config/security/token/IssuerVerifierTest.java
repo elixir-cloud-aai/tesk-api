@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import java.io.IOException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -249,16 +250,25 @@ public class IssuerVerifierTest {
         idp.verify(2, getRequestedFor(urlEqualTo("/jwk")));
     }
 
-    /** Locks the lock in another thread, and keeps it until the executor is shut down */
+    /**
+     * Locks the lock in another thread, and keeps it until the executor is shut down.
+     *
+     * <p>One task takes, holds and releases the lock, so that a shutdown can't drop a queued
+     * release and leave the lock to a finished thread.
+     */
     private static void holdLock(ExecutorService executor, ReentrantLock lock) throws Exception {
-        Future<?> locked = executor.submit(lock::lock);
-        locked.get(5, TimeUnit.SECONDS);
+        CountDownLatch locked = new CountDownLatch(1);
         executor.submit(() -> {
+            lock.lock();
             try {
+                locked.countDown();
                 Thread.sleep(60_000);
             } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
                 lock.unlock();
             }
         });
+        assertTrue(locked.await(5, TimeUnit.SECONDS));
     }
 }
