@@ -367,13 +367,13 @@ jobs:
   # The token is a secret of the `release` environment, like the other release
   # credentials, so this job needs an approval there, too. The job only runs
   # once the repository is registered at Pubgrade: `PUBGRADE_URL` is an
-  # organization variable, visible to every repository, so the job also needs
+  # organization variable, visible to many repositories, so the job also needs
   # the repository variable `PUBGRADE_REPOSITORY_ID`. Both have to be visible
   # to the job's `if:`, which is evaluated before the job enters its
   # environment (variables of the environment don't count), and a check in a
   # step would leave every release of an unregistered repository waiting for
   # an approval that serves nothing. With the identifier set, the step fails
-  # if `PUBGRADE_TOKEN` is missing or invalid (or the identifier is invalid).
+  # if `PUBGRADE_TOKEN` is missing, or the identifier or token is invalid.
   # See "Versioning and releases" in `docs/development.md` for where to set
   # them.
   notify:
