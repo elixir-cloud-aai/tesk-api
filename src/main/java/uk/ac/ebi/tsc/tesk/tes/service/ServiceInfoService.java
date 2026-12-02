@@ -6,8 +6,12 @@ import java.time.ZoneOffset;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.Optional;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.info.BuildProperties;
 import org.springframework.core.io.Resource;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -35,8 +39,34 @@ public class ServiceInfoService {
 
     private final Resource resourceFile;
 
-    public ServiceInfoService(@Value("${tesk.api.service-info.location}") Resource resourceFile) {
+    /** The version of the build (`project.version`), or null without build info */
+    private final String buildVersion;
+
+    /**
+     * Reads the service info from the file, and reports the version of the build if the file sets
+     * none
+     *
+     * @param resourceFile the YAML file of the service info
+     * @param buildProperties the build info of the jar (`META-INF/build-info.properties`), if any
+     */
+    @Autowired
+    public ServiceInfoService(
+            @Value("${tesk.api.service-info.location}") Resource resourceFile,
+            ObjectProvider<BuildProperties> buildProperties) {
+        this(
+                resourceFile,
+                Optional.ofNullable(buildProperties.getIfAvailable())
+                        .map(BuildProperties::getVersion)
+                        .orElse(null));
+    }
+
+    /**
+     * @param resourceFile the YAML file of the service info
+     * @param buildVersion the version that service info reports if the file sets none, or null
+     */
+    public ServiceInfoService(Resource resourceFile, String buildVersion) {
         this.resourceFile = resourceFile;
+        this.buildVersion = buildVersion;
     }
 
     @PostConstruct
@@ -62,6 +92,16 @@ public class ServiceInfoService {
             }
             // TESK supports no backend parameters, whatever the file lists (TES 1.1)
             loaded.setTesResourcesBackendParameters(Collections.emptyList());
+            // The running build is the source of truth for the version, unless the file sets one
+            // (e.g., after an upgrade of only the image, TESK#354)
+            if (loaded.getVersion() == null || loaded.getVersion().isBlank()) {
+                loaded.setVersion(buildVersion);
+                if (buildVersion == null) {
+                    log.warn(
+                            "Service info sets no version, and there is no build info to take it"
+                                    + " from: it reports none; set version in the file");
+                }
+            }
             serviceInfo = loaded;
         } catch (Exception e) {
             log.error("Unable to parse Service Info Yaml", e);

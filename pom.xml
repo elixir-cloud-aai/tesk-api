@@ -150,6 +150,19 @@
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
+                <executions>
+                    <!-- META-INF/build-info.properties, whose version service info
+                         reports if its file sets none; without the build time, so
+                         that builds of the same source stay the same -->
+                    <execution>
+                        <goals>
+                            <goal>build-info</goal>
+                        </goals>
+                        <configuration>
+                            <time>off</time>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
             <!-- Sets the path of each dependency as a property (e.g.
                  `${org.mockito:mockito-core:jar}`), for the agents of the tests -->
