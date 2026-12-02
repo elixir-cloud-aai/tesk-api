@@ -1,5 +1,12 @@
 # Upgrading
 
+## To 2.1.1
+
+Nothing to change: 2.1.1 fixes how task states are derived from
+Kubernetes jobs (a task whose taskmaster's job is just finishing is no
+longer reported as `SYSTEM_ERROR`) and has the settings of 2.1.0. Upgrade
+from 2.0.0 or earlier as described in [To 2.1.0](#to-210).
+
 ## To 2.1.0
 
 - **Authentication with the token validator (breaking, security).** TESK
