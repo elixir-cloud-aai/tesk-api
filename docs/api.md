@@ -347,7 +347,10 @@ fields](#tes-11-fields)). The content comes from a YAML file, set by
 Set it to a file of your deployment, e.g. from a ConfigMap: the built-in one
 describes a test environment. Service info always reports
 `tesResources_backend_parameters: []`: TESK supports no backend parameters,
-whatever the file lists (it logs a warning if the file lists any).
+whatever the file lists (it logs a warning if the file lists any). If the
+file sets no `version`, service info reports the version of the running TESK
+API (from the build info in its jar), so it stays right after an upgrade of
+only the image; a `version` in the file wins.
 
 By default, service info is public, also with the `auth` profile, so that
 registries and clients can see what a service offers and how to get access.

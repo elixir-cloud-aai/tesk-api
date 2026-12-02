@@ -221,7 +221,10 @@ organisation, contact, documentation URL, environment and storage locations
 are yours to fill in. `tesResources_backend_parameters` may be left out or
 set to `[]`: TESK supports no backend parameters (see [TES 1.1
 fields](api.md#tes-11-fields)), so service info always reports `[]`, and
-TESK API logs a warning if the file lists any.
+TESK API logs a warning if the file lists any. Leave `version` out (as the
+built-in file does): service info then reports the version of the running
+TESK API, which stays right after an upgrade of only the image (e.g., by an
+automatic patch upgrade). A `version` in the file overrides it.
 
 Service info is public by default, also with the `auth` profile; if it
 names anything that only your users should see, set

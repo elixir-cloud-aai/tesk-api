@@ -4,6 +4,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 
 import java.io.File;
 import java.io.IOException;
@@ -82,6 +83,62 @@ public class ServiceInfoServiceTest {
         assertThat(info.toString(), containsString("tesResourcesBackendParameters: []"));
         assertThat(info, is(not(new TesServiceInfo())));
         assertThat(info, is(not(new TesServiceInfo().storage(Collections.emptyList()))));
+    }
+
+    /**
+     * Without a version in the file, service info reports the version of the build, so that it
+     * follows the running image also after an image-only upgrade (TESK#354)
+     */
+    @Test
+    public void getServiceInfo_buildVersionWithoutVersionInFile() {
+        ServiceInfoService service = new ServiceInfoService(serviceInfoFile, "9.8.7");
+        service.setUp();
+        assertThat(service.getServiceInfo().getVersion(), is("9.8.7"));
+    }
+
+    /** An empty version in the file counts as none */
+    @Test
+    public void getServiceInfo_buildVersionWithEmptyVersionInFile() throws IOException {
+        File file = new File(folder, "service-info.yaml");
+        Files.write(file.toPath(), "name: first\nversion: ''\n".getBytes(StandardCharsets.UTF_8));
+        ServiceInfoService service = new ServiceInfoService(new FileSystemResource(file), "9.8.7");
+        service.setUp();
+        assertThat(service.getServiceInfo().getVersion(), is("9.8.7"));
+    }
+
+    /** A version in the file overrides the version of the build */
+    @Test
+    public void getServiceInfo_versionInFileOverridesBuildVersion() throws IOException {
+        File file = new File(folder, "service-info.yaml");
+        Files.write(
+                file.toPath(),
+                "name: first\nversion: 1.2.3-custom\n".getBytes(StandardCharsets.UTF_8));
+        ServiceInfoService service = new ServiceInfoService(new FileSystemResource(file), "9.8.7");
+        service.setUp();
+        assertThat(service.getServiceInfo().getVersion(), is("1.2.3-custom"));
+    }
+
+    /** Without build info (e.g., classes run outside the jar), the version stays unset */
+    @Test
+    public void getServiceInfo_noVersionWithoutBuildInfo() {
+        ServiceInfoService service = new ServiceInfoService(serviceInfoFile, (String) null);
+        service.setUp();
+        assertThat(service.getServiceInfo().getVersion(), is(nullValue()));
+    }
+
+    /** The version of the build is taken again on every reload, after a changed file too */
+    @Test
+    public void reload_keepsTheBuildVersion() throws IOException {
+        File file = new File(folder, "service-info.yaml");
+        Files.write(
+                file.toPath(), "name: first\nversion: 1.0.0\n".getBytes(StandardCharsets.UTF_8));
+        ServiceInfoService service = new ServiceInfoService(new FileSystemResource(file), "9.8.7");
+        service.setUp();
+        Files.write(file.toPath(), "name: second\n".getBytes(StandardCharsets.UTF_8));
+
+        service.reload();
+
+        assertThat(service.getServiceInfo().getVersion(), is("9.8.7"));
     }
 
     /** The file is read again periodically, so that changes need no restart */

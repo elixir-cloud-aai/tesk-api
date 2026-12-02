@@ -1,5 +1,15 @@
 # Upgrading
 
+## To the next release
+
+- **Service info reports the running version.** If the service-info file
+  (`TESK_API_SERVICE_INFO_LOCATION`) sets no `version` (or an empty one),
+  service info reports the version of the running TESK API, so it stays
+  right after an upgrade of only the image (e.g., by an automatic patch
+  upgrade). The built-in file no longer sets one. A `version` in your file
+  still wins: remove it from your file to get the running version (the Helm
+  chart of TESK leaves it out for tesk-api releases with this change).
+
 ## To 2.1.1
 
 Nothing to change: 2.1.1 fixes how task states are derived from

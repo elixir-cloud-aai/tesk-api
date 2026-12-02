@@ -290,6 +290,10 @@ jobs:
           start "${noauth[@]}"
           check "${api}/service-info" 200
           curl --silent --fail "${host}${api}/service-info" | jq -e '.type.artifact | ascii_downcase == "tes"'
+          # The built-in service info sets no version: the image reports the
+          # version of its build, the one in `pom.xml` (TESK#354)
+          pom="$(python3 -c 'import xml.etree.ElementTree as e; print(e.parse("pom.xml").getroot().find("{http://maven.apache.org/POM/4.0.0}version").text)')"
+          curl --silent --fail "${host}${api}/service-info" | jq -e --arg version "${pom}" '.version == $version'
           # The Swagger UI is off by default; the API description is not.
           # Its former path, an alias in 2.0.0, is gone (#188)
           check / 404
