@@ -69,13 +69,6 @@ public class ServiceInfoService {
         this.buildVersion = buildVersion;
     }
 
-    /**
-     * @param resourceFile the YAML file of the service info, which alone sets the version
-     */
-    public ServiceInfoService(Resource resourceFile) {
-        this(resourceFile, (String) null);
-    }
-
     @PostConstruct
     public void setUp() {
         loadYaml();
@@ -103,6 +96,11 @@ public class ServiceInfoService {
             // (e.g., after an upgrade of only the image, TESK#354)
             if (loaded.getVersion() == null || loaded.getVersion().isBlank()) {
                 loaded.setVersion(buildVersion);
+                if (buildVersion == null) {
+                    log.warn(
+                            "Service info sets no version, and there is no build info to take it"
+                                    + " from: it reports none; set version in the file");
+                }
             }
             serviceInfo = loaded;
         } catch (Exception e) {

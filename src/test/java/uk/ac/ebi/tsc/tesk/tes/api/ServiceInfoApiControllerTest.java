@@ -25,7 +25,7 @@ public class ServiceInfoApiControllerTest {
     public void setUp() {
         ServiceInfoService service =
                 new ServiceInfoService(
-                        new FileSystemResource("src/main/resources/service-info.yaml"));
+                        new FileSystemResource("src/main/resources/service-info.yaml"), "1.0.0");
         service.setUp();
         assertNotNull(service.getServiceInfo(), "built-in service-info.yaml could not be parsed");
         mvc =

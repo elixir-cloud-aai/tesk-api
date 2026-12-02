@@ -224,7 +224,9 @@ fields](api.md#tes-11-fields)), so service info always reports `[]`, and
 TESK API logs a warning if the file lists any. Leave `version` out (as the
 built-in file does): service info then reports the version of the running
 TESK API, which stays right after an upgrade of only the image (e.g., by an
-automatic patch upgrade). A `version` in the file overrides it.
+automatic patch upgrade). It is the version in `pom.xml`, which is `X.Y.Z`
+also for pre-releases (`X.Y.Zrc1`) and for images built from `dev` (the last
+release); a `version` in the file overrides it.
 
 Service info is public by default, also with the `auth` profile; if it
 names anything that only your users should see, set

@@ -8,7 +8,11 @@
   right after an upgrade of only the image (e.g., by an automatic patch
   upgrade). The built-in file no longer sets one. A `version` in your file
   still wins: remove it from your file to get the running version (the Helm
-  chart of TESK leaves it out for tesk-api releases with this change).
+  chart of TESK leaves it out for tesk-api releases with this change,
+  [TESK#354](https://github.com/elixir-cloud-aai/TESK/issues/354)). The
+  version of the build is the one in `pom.xml`: pre-release images (e.g.
+  `X.Y.Zrc1`) report `X.Y.Z`, and images built from `dev` the last release;
+  set `version` in your file if you run those and need the exact tag.
 
 ## To 2.1.1
 
