@@ -66,4 +66,38 @@ public class ForwardedHeadersIT {
         assertThat(JSON.readTree(description.body()).path("servers").path(0).path("url").asString())
                 .isEqualTo("https://tesk.example.org");
     }
+
+    @Test
+    public void forwardedPort_isPartOfServerUrl() throws Exception {
+        HttpResponse<String> description =
+                CLIENT.send(
+                        HttpRequest.newBuilder(
+                                        URI.create("http://localhost:" + port + API_DOCS_URL))
+                                .header("X-Forwarded-Host", "tesk.example.org")
+                                .header("X-Forwarded-Port", "8443")
+                                .header("X-Forwarded-Proto", "https")
+                                .build(),
+                        HttpResponse.BodyHandlers.ofString());
+
+        assertThat(JSON.readTree(description.body()).path("servers").path(0).path("url").asString())
+                .isEqualTo("https://tesk.example.org:8443");
+    }
+
+    /** Spring Security sends the header only for requests that it takes for HTTPS. */
+    @Test
+    public void forwardedHttps_makesRequestSecure() throws Exception {
+        URI uri = URI.create("http://localhost:" + port + API_DOCS_URL);
+
+        HttpResponse<Void> forwarded =
+                CLIENT.send(
+                        HttpRequest.newBuilder(uri).header("X-Forwarded-Proto", "https").build(),
+                        HttpResponse.BodyHandlers.discarding());
+        HttpResponse<Void> direct =
+                CLIENT.send(
+                        HttpRequest.newBuilder(uri).build(),
+                        HttpResponse.BodyHandlers.discarding());
+
+        assertThat(forwarded.headers().firstValue("Strict-Transport-Security")).isPresent();
+        assertThat(direct.headers().firstValue("Strict-Transport-Security")).isEmpty();
+    }
 }
