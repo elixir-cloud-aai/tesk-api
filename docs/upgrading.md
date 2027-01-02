@@ -14,8 +14,9 @@
   `X.Y.Zrc1`) report `X.Y.Z`, and images built from `dev` the last release;
   set `version` in your file if you run those and need the exact tag.
 - **Spring Boot 4.2 (security).** TESK API runs on Spring Boot 4.2.1
-  (fixes CVE-2026-59414) with Tomcat 11.0.30 (fixes CVE-2026-118028). There
-  is nothing to change, but two things to know:
+  (fixes CVE-2026-59414) with Tomcat 11.0.30 (fixes CVE-2026-118028).
+  TESK API doesn't use the affected parts of either. There is nothing to
+  change, but two things to know:
 
     * Behind a reverse proxy, keep using
       `SERVER_FORWARD_HEADERS_STRATEGY`. Spring Boot has a new name
